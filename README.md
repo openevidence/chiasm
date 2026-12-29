@@ -48,7 +48,7 @@ chiasm.align_to_bam("reference.fa", "reads.fq.gz", "sample.bam", sample_name="PR
 - **One caller across every major sequencing platform:** Replaces multi-tool stacks (`Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, `cuteSV`) with one native CPU engine that learns sequencing error rates, repeat slippage, allele balance, and copy number directly from each BAM or CRAM file.
 - **High accuracy on both small and structural variants:** Leads 32 of 33 comparisons across 18 open GIAB benchmarks, averaging **0.9858** SNP F1, **0.9564** indel F1, and **0.8254** structural-variant F1 (up to **0.9503** on Nanopore structural variants and **0.9460** on PacBio HiFi).
 - **Native multi-machine and family calling:** Accepts reads from distinct sequencing platforms together with zero input-order drift, and phases probands with parents under exact Mendelian priors across differing contig headers.
-- **Strict negative-control and symmetry calibration:** Produces zero false calls across pure-reference, depth-gradient, PCR-jackpot, strand/read-end, bimodal paired-end, and structureless controls, and zero changed calls when reversing every read across all 64 Mb of human chromosome 20.
+- **Strict negative-control and symmetry calibration:** Produces zero false calls across pure-reference, depth-gradient, PCR-jackpot, strand/read-end, bimodal paired-end, and structureless controls, and zero changed SNP calls when reversing every read across all 64 Mb of human chromosome 20.
 
 ## Benchmarks
 
@@ -68,7 +68,7 @@ chiasm.align_to_bam("reference.fa", "reads.fq.gz", "sample.bam", sample_name="PR
 
 *Figure 2: Simulated hard cases including homozygous-skewed contigs, de novo trio mutations, focal four-copy gains, and bimodal paired-end artifacts (A); whole-chromosome reverse-complement invariance across 64 Mb of human chr20 (B); five negative-control classes and determinism checks (C); Mendelian violation rates on related vs unrelated trios (D); and copy-number accuracy on chrX, chrY, chrM, and exomes (E).*
 
-CHIASM stays quiet when no true variant is present and gives the same calls when reads are reversed, renamed, shuffled, or recompressed. One known edge case remains in a low-depth pure-reference unit control (1 false call in 500 kb at 5× depth), and Clair3 scores marginally higher on HG004 chr20 HiFi SNPs (0.9990 vs 0.9989) and legacy ONT R9.4.1 SNPs.
+CHIASM stays quiet when no true variant is present and gives the same SNP calls when reads are reversed, renamed, shuffled, or recompressed. One known edge case remains in a low-depth pure-reference unit control (1 false call in 500 kb at 5× depth), and Clair3 scores marginally higher on HG004 chr20 HiFi SNPs (0.9990 vs 0.9989) and legacy ONT R9.4.1 SNPs.
 
 ## How it works
 
