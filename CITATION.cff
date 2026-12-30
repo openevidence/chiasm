@@ -1,12 +1,16 @@
 cff-version: 1.2.0
-message: "If you use CHIASM in your research, please cite this software."
+message: "If you use CHIASM in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "CHIASM: Zero-Tuning Unified Germline, Structural, and Mendelian Trio Variant Calling"
 type: software
-authors:
-  - family-names: "Tarashansky"
-    given-names: "Alexander"
-    affiliation: "OpenEvidence"
 version: "2.4.0"
 date-released: "2026-12-28"
 license: MIT
 repository-code: "https://github.com/openevidence/chiasm"
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+  - name: OpenEvidence
+contact:
+  - name: OpenEvidence
+    website: "https://www.openevidence.com"

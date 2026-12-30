@@ -93,11 +93,11 @@ For every input file, CHIASM places each contig in a canonical physical orientat
 
 ```bibtex
 @software{tarashansky2026chiasm,
-  author  = {Tarashansky, Alexander},
-  title   = {CHIASM: Unified Zero-Tuning Variant and Structural Variant Calling},
-  version = {2.4.0},
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {CHIASM: Zero-Tuning Unified Germline, Structural, and Mendelian Trio Variant Calling},
   year    = {2026},
-  url     = {https://github.com/openevidence/chiasm}
+  url     = {https://github.com/openevidence/chiasm},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
