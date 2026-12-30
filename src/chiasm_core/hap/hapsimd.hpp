@@ -1,5 +1,8 @@
 #pragma once
 #include <bit>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include "hapcore.hpp"
 namespace hap {
 // ---------------------------------------------------------------- inner loops, four numbers at a time
@@ -79,6 +82,72 @@ HAP_IN double transit_(double* M, double* D, const double* e, const double* w, i
     }
     return HAP_SUM(sum);
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Two consecutive original four-row packets. After the same local
+// prefix expansion, only their last coefficients carry over. Produce
+// both from the independent packet sums; in particular, do not change
+// a multiplication and an addition into a fused operation.
+template<bool Exit,bool Flank>
+__attribute__((target("avx512f,avx2"),always_inline))
+static inline double adjacent(double* M,double* D,const double* e,const double* w,
+                              int lo,int hi,const Gain& g,const Costs& c){
+    const double r=g.on,r2=r*r,r3=r2*r;
+    const auto R=_mm512_set1_pd(r),R2=_mm512_set1_pd(r2),R4=_mm512_set1_pd(r2*r2);
+    const auto power=_mm512_setr_pd(1,r,r2,r3,1,r,r2,r3);
+    const auto any=_mm512_set1_pd(g.any),a=_mm512_set1_pd(g.a),b=_mm512_set1_pd(g.b);
+    const auto stay=_mm512_set1_pd(c.stay),go=_mm512_set1_pd(c.go),ge=_mm512_set1_pd(c.ge);
+    const auto gx=_mm512_set1_pd(c.gx),xd=_mm512_set1_pd(c.xd);
+    const auto before=_mm512_setr_epi64(0,0,1,2,4,4,5,6);
+    const auto second=_mm512_setr_epi64(0,0,0,1,4,4,4,5);
+    const auto first=_mm512_set1_epi64(3),last=_mm512_set1_epi64(7);
+    auto p=_mm512_setzero_pd();
+    auto sum=_mm256_setzero_pd();
+    // Fitter pads every input by at least one vector. The last write
+    // is still to exactly as many whole four-cell packets as before.
+    auto m=_mm512_loadu_pd(M+lo);
+    for(int i=lo;;i+=8){
+        const int left=hi-i;
+        auto q=any;
+        if constexpr(Flank)q=_mm512_add_pd(_mm512_add_pd(q,_mm512_mul_pd(a,_mm512_loadu_pd(g.A+i))),
+                                                        _mm512_mul_pd(b,_mm512_loadu_pd(g.B+i)));
+        const auto x=_mm512_mul_pd(_mm512_mul_pd(m,q),_mm512_loadu_pd(g.own+i));
+        const auto y=_mm512_add_pd(x,_mm512_mul_pd(R,_mm512_maskz_permutexvar_pd(0xee,before,x)));
+        const auto z=_mm512_add_pd(y,_mm512_mul_pd(R2,_mm512_maskz_permutexvar_pd(0xcc,second,y)));
+        const auto mid=_mm512_add_pd(_mm512_permutexvar_pd(first,z),_mm512_mul_pd(p,R4));
+        const auto prev=_mm512_mask_blend_pd(0xf0,p,mid);
+        const auto push=_mm512_add_pd(_mm512_maskz_permutexvar_pd(0xee,before,z),_mm512_mul_pd(prev,power));
+        const auto live=left>=7?__mmask8(255):__mmask8((1u<<(left+1))-1);
+        const auto ins=_mm512_mul_pd(_mm512_maskz_mov_pd(live,push),gx);
+        p=_mm512_add_pd(_mm512_permutexvar_pd(last,z),_mm512_mul_pd(mid,R4));
+        const auto d=_mm512_loadu_pd(D+i),del=_mm512_mul_pd(d,xd);
+        if constexpr(Exit){
+            const auto v=_mm512_mul_pd(_mm512_add_pd(_mm512_add_pd(m,ins),del),_mm512_loadu_pd(w+i));
+            sum=_mm256_add_pd(sum,_mm512_castpd512_pd256(v));
+            if(left>=4)sum=_mm256_add_pd(sum,_mm512_extractf64x4_pd(v,1));
+        }
+        const auto match=_mm512_mul_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(m,stay),ins),del),_mm512_loadu_pd(e+i));
+        const auto loss=_mm512_add_pd(_mm512_mul_pd(_mm512_mul_pd(m,go),_mm512_loadu_pd(c.gap+i)),_mm512_mul_pd(d,ge));
+        if(left<8){
+            const auto rows=__mmask8(left>=4?255:15);
+            _mm512_mask_storeu_pd(M+i+1,rows,match);
+            _mm512_mask_storeu_pd(D+i,rows,loss);
+            break;
+        }
+        m=_mm512_loadu_pd(M+i+8);
+        _mm512_storeu_pd(M+i+1,match);_mm512_storeu_pd(D+i,loss);
+    }
+    return (sum[0]+sum[1])+(sum[2]+sum[3]);
+}
+__attribute__((target("avx512f,avx2")))
+inline double paired_packets(double* M,double* D,const double* e,const double* w,
+                             int lo,int hi,const Gain& g,const Costs& c){
+    if(lo>hi)return 0;
+    // Both flanking contributions literally vanish for a plain edge.
+    const bool two=g.a!=0 || g.b!=0;
+    if(w)return two?adjacent<true,true>(M,D,e,w,lo,hi,g,c):adjacent<true,false>(M,D,e,w,lo,hi,g,c);
+    return two?adjacent<false,true>(M,D,e,w,lo,hi,g,c):adjacent<false,false>(M,D,e,w,lo,hi,g,c);
+}
+#endif
 HAP_IN double exits_(const double* M, const double* I, const double* D, const double* w, int lo, int hi, const Costs& c) {
     V4 s{};
     for (int i = lo; i <= hi; i += 4) s += (HAP_OF(M + i) + HAP_OF(I + i) * c.gx + HAP_OF(D + i) * c.xd) * HAP_OF(w + i);
@@ -152,7 +221,7 @@ HAP_IN double meet_(const double* M, const double* I, const double* D, const dou
     return z + HAP_SUM(s);
 }
 // ---- repeats (score_tract). Products over n reads, in Q lanes, a multiple of four: m = product of p a + (1 - p) b and, if asked for, u = product of
-// (a + b) / 2; a and b go on by `step` from read to read. The largest lane is brought to one and its logarithm goes to s
+// (a + b) / 2; a and b are selected from the dictionary row of each read. The largest lane is brought to one and its logarithm goes to s
 template <int N>
 HAP_IN double level_(V4 (&m)[N], int B) {
     V4 t = m[0];
@@ -162,12 +231,13 @@ HAP_IN double level_(V4 (&m)[N], int B) {
     for (int k = 0; k < B; ++k) m[k] = m[k] / x;
     return std::log(x);
 }
-HAP_IN void product_(const double* a, const double* b, size_t step, const double* p, int n, int Q, double* m, double* u, double* s) {
+HAP_IN void product_(const double* const* rows, size_t left, size_t right, const double* p, int n, int Q, double* m, double* u, double* s) {
     V4 M[4] = {}, U[4] = {};
     const int B = Q / 4;
     for (int k = 0; k < B; ++k) M[k] = U[k] = V4{} + 1.0;
     s[0] = s[1] = 0;
-    for (int r = 0; r < n; ++r, a += step, b += step) {
+    for (int r = 0; r < n; ++r) {
+        const double* a=rows[r]+left, *b=rows[r]+right;
         const double x = p[r], y = 1 - x;
         for (int k = 0; k < B; ++k) {
             const V4 v = HAP_OF(a + 4 * k), w = HAP_OF(b + 4 * k);
@@ -206,7 +276,8 @@ HAP_IN double blend_(const double* x, const double* y, int n, const double* c, d
 struct Heap {
     int d, n;              // the change, and how many reads show it
     const double *law;     // mean chance of that among these reads, by the change of their copy: rows of lanes
-    const double *lk, *p;  // the same for every read, and the chance that it comes from the first copy
+    const double* const* lk; // the conditional law of each read
+    const double* p;       // its chance of coming from the first copy
     const int* alike;      // how many reads from this one on are the same in both
     const double* from[4]; // chance that j of the reads come from the first copy, j = 0 to n, by what is known of it (see Draw): FEW, ANY by lane
     double one;            // the chances are brought near one: they are multiplied by this for every read
@@ -216,7 +287,7 @@ enum Draw { PHASED, EVEN, FEW, ANY };
 // For two copies, rows x and y of the laws, whose changes differ by `by`: chance of all that the heaps show, in B times four lanes, which m is
 // multiplied by. A slip is shown by the reads of the two copies in heaps that lie `by` apart, so that the heaps make chains. How many reads of a heap
 // come from the first copy is summed over along the chain; a slip that reads of both copies show has the mean chance over all orders of these reads.
-// share: of the second copy, by lane; at: the lane of the laws that is used then. Q: lanes of the laws, step: from read to read
+// share: of the second copy, by lane; at: the lane of the laws that is used then. Q: lanes of the laws
 
 // f(j,l) for adjacent heaps is independent of how copy counts are drawn.
 // On diagonal n=j+l both predecessors live on n-1. Walk l downward so
@@ -247,7 +318,9 @@ HAP_IN void occupy_(const Occupancy& z) {
             const double c=double(n)*inv*z.two;
             auto* cur=f+size_t(n)*R;
             auto* dest=w+size_t(m-n)*jump;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for(int k=0;k<R;++k){
                 const double q=c*(b[k]+shift)*cur[k-R];
                 cur[k]=q;
@@ -262,7 +335,9 @@ HAP_IN void occupy_(const Occupancy& z) {
             auto* cur=f+size_t(l)*R;
             auto* dest=w+size_t(m-l)*jump;
             const auto* src=v+size_t(j)*jump;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for(int k=0;k<R;++k){
                 const double q=u*(a[k]+shift)*cur[k]+c*(b[k]+shift)*cur[k-R];
                 cur[k]=q;
@@ -274,7 +349,9 @@ HAP_IN void occupy_(const Occupancy& z) {
             const double u=double(n)*inv*z.one;
             auto* dest=w+size_t(m)*jump;
             const auto* src=v+size_t(n)*jump;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for(int k=0;k<R;++k){
                 const double q=u*(a[k]+shift)*f[k];
                 f[k]=q;
@@ -299,7 +376,7 @@ inline void occupy(const Occupancy& z) {
     occupy_<R,N>(z);
 }
 template <int B, int W, int N=1>
-HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, const double* share, int at, double* m,
+HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, const double* share, int at, double* m,
                    double* alternate=nullptr, double* scale=nullptr) {
     constexpr int R=4*B;
     constexpr size_t stride=R*N;
@@ -337,7 +414,7 @@ HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int 
         for (int k = 0; k < B; ++k) row(a[k], h.law, x, k), row(b[k], h.law, y, k);
         for (int r = 0, same; r < h.n; r += same) {
             same = h.alike[r];
-            const double* t = h.lk + r * step;
+            const double* t = h.lk[r];
             const double p = d || W == EVEN ? 0.5 : W == PHASED ? h.p[r] : 0;
             for (int k = 0; k < B; ++k) {
                 const V4 q = W < FEW ? V4{} + p : 1.0 - HAP_OF(share + 4 * k), o = 1.0 - q;
@@ -432,20 +509,20 @@ HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int 
     }
     return s[0];
 }
-HAP_IN double urns_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw how, const double* share, int at, double* m, double* aux, double* amount) {
+HAP_IN double urns_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, Draw how, const double* share, int at, double* m, double* aux, double* amount) {
     if(aux){
-        if (Q==4) return urn_<1,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
-        if (Q==8) return urn_<2,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
-        if (Q==12) return urn_<3,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
-        if (Q==16) return urn_<4,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
+        if (Q==4) return urn_<1,PHASED,2>(H,nh,x,y,by,tau,Q,share,at,m,aux,amount);
+        if (Q==8) return urn_<2,PHASED,2>(H,nh,x,y,by,tau,Q,share,at,m,aux,amount);
+        if (Q==12) return urn_<3,PHASED,2>(H,nh,x,y,by,tau,Q,share,at,m,aux,amount);
+        if (Q==16) return urn_<4,PHASED,2>(H,nh,x,y,by,tau,Q,share,at,m,aux,amount);
     }
-    if (how == FEW) return urn_<2, FEW>(H, nh, x, y, by, tau, Q, step, share, at, m);
-    if (how == ANY) return urn_<2, ANY>(H, nh, x, y, by, tau, Q, step, share, at, m);
+    if (how == FEW) return urn_<2, FEW>(H, nh, x, y, by, tau, Q, share, at, m);
+    if (how == ANY) return urn_<2, ANY>(H, nh, x, y, by, tau, Q, share, at, m);
     if (how == EVEN)
-        return Q == 4 ? urn_<1, EVEN>(H, nh, x, y, by, tau, Q, step, share, at, m) : Q == 8 ? urn_<2, EVEN>(H, nh, x, y, by, tau, Q, step, share, at, m)
-               : Q == 12 ? urn_<3, EVEN>(H, nh, x, y, by, tau, Q, step, share, at, m) : urn_<4, EVEN>(H, nh, x, y, by, tau, Q, step, share, at, m);
-    return Q == 4 ? urn_<1, PHASED>(H, nh, x, y, by, tau, Q, step, share, at, m) : Q == 8 ? urn_<2, PHASED>(H, nh, x, y, by, tau, Q, step, share, at, m)
-           : Q == 12 ? urn_<3, PHASED>(H, nh, x, y, by, tau, Q, step, share, at, m) : urn_<4, PHASED>(H, nh, x, y, by, tau, Q, step, share, at, m);
+        return Q == 4 ? urn_<1, EVEN>(H, nh, x, y, by, tau, Q, share, at, m) : Q == 8 ? urn_<2, EVEN>(H, nh, x, y, by, tau, Q, share, at, m)
+               : Q == 12 ? urn_<3, EVEN>(H, nh, x, y, by, tau, Q, share, at, m) : urn_<4, EVEN>(H, nh, x, y, by, tau, Q, share, at, m);
+    return Q == 4 ? urn_<1, PHASED>(H, nh, x, y, by, tau, Q, share, at, m) : Q == 8 ? urn_<2, PHASED>(H, nh, x, y, by, tau, Q, share, at, m)
+           : Q == 12 ? urn_<3, PHASED>(H, nh, x, y, by, tau, Q, share, at, m) : urn_<4, PHASED>(H, nh, x, y, by, tau, Q, share, at, m);
 }
 // The same, in less time, but never less than that: as if every read of a heap found all others that may have the same slip there before it, and as if
 // all reads of a heap were its mean. Where no slip is shared and the reads of a heap are alike and their copy is unknown, this is the chance itself
@@ -529,8 +606,9 @@ HAP_IN double triple_(const double* x, const double* y, const double* z, int n) 
     return HAP_SUM(t);
 }
 // which copy a read comes from: adds p w / (p a + (1 - p) b) and (1 - p) w / (p a + (1 - p) b) to the two rows of its kind
-HAP_IN void share_(const double* a, const double* b, size_t step, const double* p, const double* w, const int* kind, int n, int Q, double* C) {
-    for (int r = 0; r < n; ++r, a += step, b += step) {
+HAP_IN void share_(const double* const* rows, size_t left, size_t right, const double* p, const double* w, const int* kind, int n, int Q, double* C) {
+    for (int r = 0; r < n; ++r) {
+        const double* a=rows[r]+left, *b=rows[r]+right;
         if (kind[r] < 0) continue;
         const double x = p[r], y = 1 - x;
         double* t = C + (size_t)kind[r] * 2 * Q;
@@ -544,10 +622,11 @@ HAP_IN void share_(const double* a, const double* b, size_t step, const double* 
 
 // ---- pairs of haplotypes (window). ya, yb, y0: how well each of R reads (a multiple of four; beyond the last one all are one) fits the two and the
 // reference; w: weight of each read, q: chance that it comes from the first copy
-// logarithms of products over reads: of the best of the three fits, of the mean of both, with the copies known one way or the other, of what a read
-// of another origin gains; k, m: reads that tell the two apart, and tell for the first; kr, mr: the same for the reference against both
+// logarithms of products over reads: of the mean of both (even), with the copies known one way or the other (one, two); k, m: reads that tell for the first,
+// and that tell the two apart. few, k0, m0: the first and these two if all reads that fit the reference best are of another origin, which then say nothing
+// of the two; kr, mr: reads that tell for the reference, and that tell it from both
 struct PairSums {
-    double top, even, k, m, one, two, stray, kr, mr;
+    double even, one, two, k, m, few, k0, m0, kr, mr;
 };
 HAP_IN double best_(const double* ya, const double* yb, const double* y0, int R) {
     V4 t = V4{} + 1.0;
@@ -564,7 +643,7 @@ HAP_IN double best_(const double* ya, const double* yb, const double* y0, int R)
 }
 HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, const double* w, const double* q, int R, bool phased, bool strays) {
     PairSums S{};
-    V4 e = V4{} + 1.0, o = e, u = e, x = e, k{}, m{}, kr{}, mr{};
+    V4 e = V4{} + 1.0, o = e, u = e, x = e, k{}, m{}, k0{}, m0{}, kr{}, mr{};
     const V4 one = V4{} + 1.0;
     auto level = [](V4& t) {
         const double l = std::log(t[0]) + std::log(t[1]) + std::log(t[2]) + std::log(t[3]);
@@ -573,9 +652,10 @@ HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, cons
     };
     for (int r = 0; r < R; r += 4) {
         const V4 a = HAP_OF(ya + r), b = HAP_OF(yb + r), g = (a + b) * 0.5, f = HAP_OF(w + r) * (HAP_MAX(a, b) * 2 / (a + b) - 1.0);
+        const L4 first = a > b;
         e *= g;
         m += f;
-        k += (V4)((L4)f & (a > b));
+        k += (V4)((L4)f & first);
         if (phased) {
             const V4 p = HAP_OF(q + r);
             o *= p * a + (one - p) * b;
@@ -586,7 +666,9 @@ HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, cons
             const L4 n = c > y * (1 + 1e-9);  // a read that fits both alike is no stray, whatever is left of it by rounding
             mr += h;
             kr += (V4)((L4)h & n);
-            x *= (V4)(((L4)(c / g) & n) | ((L4)one & ~n));
+            m0 += (V4)((L4)f & ~n);
+            k0 += (V4)((L4)f & first & ~n);
+            x *= (V4)(((L4)c & n) | ((L4)g & ~n));
         }
         if (r % 32 == 28) {
             S.even += level(e);
@@ -594,7 +676,7 @@ HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, cons
                 S.one += level(o);
                 S.two += level(u);
             }
-            if (strays) S.stray += level(x);
+            if (strays) S.few += level(x);
         }
     }
     S.even += level(e);
@@ -602,9 +684,11 @@ HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, cons
         S.one += level(o);
         S.two += level(u);
     }
-    if (strays) S.stray += level(x);
+    if (strays) S.few += level(x);
     S.k = HAP_SUM(k);
     S.m = HAP_SUM(m);
+    S.k0 = HAP_SUM(k0);
+    S.m0 = HAP_SUM(m0);
     S.kr = HAP_SUM(kr);
     S.mr = HAP_SUM(mr);
     return S;
@@ -828,15 +912,15 @@ struct Loops {
     double (*exits)(const double*, const double*, const double*, const double*, int, int, const Costs&);
     double (*cross)(double*, const Repeat&, int, int, int, double*, bool);
     double (*meet)(const double*, const double*, const double*, const double*, const double*, int, int, int, const Seam&);
-    void (*product)(const double*, const double*, size_t, const double*, int, int, double*, double*, double*);
+    void (*product)(const double* const*, size_t, size_t, const double*, int, int, double*, double*, double*);
     double (*blend)(const double*, const double*, int, const double*, double*);
-    double (*urn)(const Heap*, int, int, int, int, double, int, size_t, Draw, const double*, int, double*, double*, double*);
+    double (*urn)(const Heap*, int, int, int, int, double, int, Draw, const double*, int, double*, double*, double*);
     double (*bound)(const Heap*, int, int, int, int, double, int, Draw, const double*, int, double*);
     void (*shown)(double, double, double, double, bool, const double*, int, double*);
     double (*form)(const double*, const double*, const double*, int);
     double (*dot)(const double*, const double*, int);
     double (*triple)(const double*, const double*, const double*, int);
-    void (*share)(const double*, const double*, size_t, const double*, const double*, const int*, int, int, double*);
+    void (*share)(const double* const*, size_t, size_t, const double*, const double*, const int*, int, int, double*);
     void (*relevel)(uint8_t*, const float*, const float*, int, float, float);
     void (*lens)(const float*, const float*, int, const float*, const double*, int, float*, double*, double*);
     double (*best)(const double*, const double*, const double*, int);
@@ -865,13 +949,13 @@ struct Loops {
                                const Seam& c) {                                                                                                  \
             return meet_(M, I, D, m, d, n, lo, hi, c);                                                                                           \
         }                                                                                                                                        \
-        how static void product(const double* a, const double* b, size_t step, const double* p, int n, int Q, double* m, double* u, double* s) { \
-            product_(a, b, step, p, n, Q, m, u, s);                                                                                              \
+        how static void product(const double* const* rows, size_t left, size_t right, const double* p, int n, int Q, double* m, double* u, double* s) { \
+            product_(rows, left, right, p, n, Q, m, u, s);                                                                                              \
         }                                                                                                                                        \
         how static double blend(const double* x, const double* y, int n, const double* c, double* m) { return blend_(x, y, n, c, m); }           \
-        how static double urn(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw w, const double* c, int at, \
+        how static double urn(const Heap* H, int nh, int x, int y, int by, double tau, int Q, Draw w, const double* c, int at, \
                               double* m, double* aux, double* amount) {                                                  \
-            return urns_(H,nh,x,y,by,tau,Q,step,w,c,at,m,aux,amount);                                                    \
+            return urns_(H,nh,x,y,by,tau,Q,w,c,at,m,aux,amount);                                                    \
         }                                                                                                                \
         how static double bound(const Heap* H, int nh, int x, int y, int by, double tau, int Q, Draw w, const double* c, int at, double* m) {    \
             return bounds_(H, nh, x, y, by, tau, Q, w, c, at, m);                                                                                \
@@ -882,9 +966,9 @@ struct Loops {
         how static double form(const double* J, const double* a, const double* b, int Q) { return form_(J, a, b, Q); }                           \
         how static double dot(const double* x, const double* y, int n) { return dot_(x, y, n); }                                                 \
         how static double triple(const double* x, const double* y, const double* z, int n) { return triple_(x, y, z, n); }                       \
-        how static void share(const double* a, const double* b, size_t step, const double* p, const double* w, const int* kind, int n, int Q,    \
+        how static void share(const double* const* rows, size_t left, size_t right, const double* p, const double* w, const int* kind, int n, int Q,    \
                               double* C) {                                                                                                       \
-            share_(a, b, step, p, w, kind, n, Q, C);                                                                                             \
+            share_(rows, left, right, p, w, kind, n, Q, C);                                                                                             \
         }                                                                                                                                        \
         how static void relevel(uint8_t* z, const float* S, const float* M, int n, float k, float b) { relevel_(z, S, M, n, k, b); }             \
         how static void lens(const float* l, const float* e, int n, const float* decay, const double* kap, int nk, float* work, double* A,       \
@@ -914,7 +998,11 @@ constexpr Loops loops_of() {
 inline const Loops& loops() {
     static const Loops L = [] {
 #if defined(__x86_64__)
-        if (__builtin_cpu_supports("avx2")) { auto k = loops_of<Wide>(); k.relevel = active_levels; return k; }
+        if (__builtin_cpu_supports("avx2")) {
+            auto k=loops_of<Wide>();k.relevel=active_levels;
+            if(__builtin_cpu_supports("avx512f"))k.transit=paired_packets;
+            return k;
+        }
 #endif
         return loops_of<Plain>();
     }();

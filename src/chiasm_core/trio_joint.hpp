@@ -608,7 +608,9 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
 
     std::exception_ptr worker_exc = nullptr;
     std::atomic<bool> worker_failed{false};
+#ifdef _OPENMP
     #pragma omp parallel for num_threads(std::max(1, threads)) schedule(dynamic, 1)
+#endif
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         if (worker_failed.load(std::memory_order_relaxed)) continue;
         try {
@@ -895,7 +897,9 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 out[vi] = gl;
             }
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp critical
+#endif
             {
                 if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
             }
@@ -939,12 +943,18 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     bool has_mat = !cfg.maternal_bam.empty();
     bool has_pat = !cfg.paternal_bam.empty();
+    validate_sample_name(cfg.proband_name, "proband sample name");
+    if (has_mat) validate_sample_name(cfg.maternal_name, "maternal sample name");
+    if (has_pat) validate_sample_name(cfg.paternal_name, "paternal sample name");
 
     // 1. Load reference contig metadata via .fai (O(1) RAM — never loads 3.1 GB whole genome!)
     LazyRefStore ref_store(cfg.ref_path);
     const auto& ref_names = ref_store.names;
     const auto& ref_lens = ref_store.lens;
     const auto& ref_tid_map = ref_store.tid_map;
+
+    VcfSink trio_sink;
+    trio_sink.open(cfg.out_vcf);
 
     // Parse optional genomic region filter consistently for BOTH read and assembly candidates
     RegionFilter reg_flt;
@@ -1758,27 +1768,8 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         }
     }
 
-    // 7. Write unified standards-compliant VCF v4.3 (plain .vcf OR native BGZF .vcf.gz + .tbi via htslib)
-    bool write_bgzf = (cfg.out_vcf.size() >= 3 && cfg.out_vcf.substr(cfg.out_vcf.size() - 3) == ".gz");
-    BgzfPtr bgz;
-    std::ofstream ofs;
-    if (write_bgzf) {
-        bgz.reset(bgzf_open(cfg.out_vcf.c_str(), "w"));
-        if (!bgz) throw std::runtime_error("Cannot open BGZF output VCF: " + cfg.out_vcf);
-    } else {
-        ofs.open(cfg.out_vcf);
-        if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
-    }
-    auto emit_str = [&](const std::string& s) {
-        if (write_bgzf) {
-            if (bgzf_write(bgz.get(), s.data(), s.size()) < 0) {
-                throw std::runtime_error("bgzf_write failed on " + cfg.out_vcf);
-            }
-        } else {
-            ofs.write(s.data(), (std::streamsize)s.size());
-            if (!ofs) throw std::runtime_error("Write failed on output VCF: " + cfg.out_vcf);
-        }
-    };
+    // 7. Write unified standards-compliant VCF v4.3 (stdout '-', plain .vcf, OR native BGZF .vcf.gz + .tbi)
+    auto emit_str = [&](const std::string& s) { trio_sink.write(s); };
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
@@ -1791,6 +1782,10 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     hdr_ss << "##ALT=<ID=INV,Description=\"Inversion\">\n";
     hdr_ss << "##ALT=<ID=DUP,Description=\"Tandem Duplication\">\n";
     hdr_ss << "##ALT=<ID=BND,Description=\"Breakend\">\n";
+    hdr_ss << "##FILTER=<ID=PASS,Description=\"All filters passed\">\n";
+    hdr_ss << "##FILTER=<ID=LowQual,Description=\"Less than 90 percent likely to be a variant\">\n";
+    hdr_ss << "##FILTER=<ID=LowGQ,Description=\"Low genotype quality\">\n";
+    hdr_ss << "##FILTER=<ID=Paralog,Description=\"Suspected paralogous mapping artifact\">\n";
     hdr_ss << "##INFO=<ID=VT,Number=1,Type=String,Description=\"Variant type (SNP,INDEL,MNV,SV)\">\n";
     hdr_ss << "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of structural variant (INS,DEL,INV,DUP,BND)\">\n";
     hdr_ss << "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Difference in length between REF and ALT alleles\">\n";
@@ -1804,7 +1799,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     hdr_ss << "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n";
     hdr_ss << "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n";
     hdr_ss << "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles\">\n";
-    hdr_ss << "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled likelihoods for genotypes\">\n";
+    hdr_ss << "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled genotype posteriors; 0 at called GT\">\n";
     if (family) hdr_ss << "##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Filter of the genotype of this sample, where any does not pass\">\n";
     hdr_ss << "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set identifier\">\n";
     hdr_ss << "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" << cfg.proband_name;
@@ -1998,16 +1993,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     buf_out.clear();
     small_until(std::numeric_limits<int>::max(), 0);
 
-    if (write_bgzf) {
-        if (bgzf_close(bgz.release()) != 0) throw std::runtime_error("bgzf_close failed on " + cfg.out_vcf);
-        if (tbx_index_build(cfg.out_vcf.c_str(), 0, &tbx_conf_vcf) != 0) {
-            throw std::runtime_error("tbx_index_build failed on " + cfg.out_vcf);
-        }
-    } else {
-        ofs.flush();
-        if (!ofs) throw std::runtime_error("Failed flushing output VCF: " + cfg.out_vcf);
-        ofs.close();
-    }
+    trio_sink.finish(/*build_tbi=*/true);
 
     summary.elapsed_s = omp_get_wtime() - t0;
     if (cfg.verbose) {

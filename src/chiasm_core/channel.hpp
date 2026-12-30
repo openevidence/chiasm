@@ -39,6 +39,18 @@ using HtsItrPtr  = std::unique_ptr<hts_itr_t, HtsItrDeleter>;
 using Bam1Ptr    = std::unique_ptr<bam1_t, Bam1Deleter>;
 using FaidxPtr   = std::unique_ptr<faidx_t, FaidxDeleter>;
 
+// Only a BAM's finished coordinate index can be shared. CRAM owns
+// its index through the stream. Each worker always has its own stream.
+inline hap::Files::Index read_index(samFile* fp, const std::string& path, const std::vector<Axis>& axes) {
+    if (fp->format.format == ::bam) {
+        for (const auto& frame : axes) {
+            const auto& file = frame.source;
+            if (file && file->bam == path && file->index) return file->index;
+        }
+    }
+    return {sam_index_load(fp, path.c_str()), HtsIdxDeleter{}};
+}
+
 inline SamFilePtr open_alignment_file(const std::string& bam_path, const std::string& ref_path) {
     SamFilePtr fp(sam_open(bam_path.c_str(), "r"));
     if (!fp) throw std::runtime_error("Cannot open alignment file: " + bam_path);
@@ -636,7 +648,7 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
     SamFilePtr fp = open_alignment_file(bam_path, ref_path);
     BamHdrPtr hdr(sam_hdr_read(fp.get()));
     if (!hdr) throw std::runtime_error("Cannot read alignment header: " + bam_path);
-    HtsIdxPtr idx(sam_index_load(fp.get(), bam_path.c_str()));
+    auto idx = read_index(fp.get(), bam_path, frames);
     if (!idx) throw std::runtime_error("Missing alignment index (.bai/.crai) for: " + bam_path);
     FaidxPtr fai(fai_load(ref_path.c_str()));
     if (!fai) throw std::runtime_error("Cannot load reference FASTA index (.fai): " + ref_path);
@@ -1284,13 +1296,13 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
     };
 
     const int p0_nt = std::clamp(threads, 1, static_cast<int>(std::min<size_t>(8, std::max<size_t>(1, wins.size()))));
-    struct P0Worker { SamFilePtr fp; HtsIdxPtr idx; FaidxPtr fai; Bam1Ptr b; };
+    struct P0Worker { SamFilePtr fp; hap::Files::Index idx; FaidxPtr fai; Bam1Ptr b; };
     std::vector<P0Worker> p0_workers;
     if (p0_nt > 1) {
         p0_workers.resize(static_cast<size_t>(p0_nt));
         for (int ti = 0; ti < p0_nt; ++ti) {
             p0_workers[ti].fp = open_alignment_file(bam_path, ref_path);
-            p0_workers[ti].idx.reset(sam_index_load(p0_workers[ti].fp.get(), bam_path.c_str()));
+            p0_workers[ti].idx = read_index(p0_workers[ti].fp.get(), bam_path, frames);
             p0_workers[ti].fai.reset(fai_load(ref_path.c_str()));
             p0_workers[ti].b.reset(bam_init1());
             if (!p0_workers[ti].idx || !p0_workers[ti].fai || !p0_workers[ti].b)
@@ -1305,7 +1317,9 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
         std::vector<Pass0WinAcc> b_acc(b_cnt);
         if (p0_nt > 1 && b_cnt > 1) {
             std::exception_ptr p0_exc = nullptr;
+#ifdef _OPENMP
             #pragma omp parallel for num_threads(p0_nt) schedule(dynamic, 1)
+#endif
             for (size_t j = 0; j < b_cnt; ++j) {
                 try {
 #ifdef _OPENMP
@@ -1316,7 +1330,9 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
                     auto& wk = p0_workers[static_cast<size_t>(tid_w)];
                     scan_one_win(b0 + j, wk.fp.get(), wk.idx.get(), wk.fai.get(), wk.b.get(), b_acc[j]);
                 } catch (...) {
+#ifdef _OPENMP
                     #pragma omp critical
+#endif
                     { if (!p0_exc) p0_exc = std::current_exception(); }
                 }
             }

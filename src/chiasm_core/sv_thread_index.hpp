@@ -33,13 +33,6 @@ class Contexts {
             else if(id!=owner) owner=recurrent;
         }
     };
-    struct Scratch {
-        storage::Array<int> counts, order;
-    };
-    static Scratch& scratch() {
-        thread_local Scratch s;
-        return s;
-    }
     storage::Array<Node> states;
     size_t longest=0;
     int split(int v,int c,int u) {
@@ -132,13 +125,13 @@ class Contexts {
         }
     }
     void finish() {
-        auto& sc=scratch();
-        sc.counts.assign(longest+1,0);
-        sc.order.resize(states.size());
+        // The order belongs to construction, not to every later chart
+        // that happens to run on the same worker.
+        storage::Array<int> counts(longest+1), order(states.size());
         const int ns=int(states.size());
         const Node* st=states.data();
-        int* cnt=sc.counts.data();
-        int* ord=sc.order.data();
+        int* cnt=counts.data();
+        int* ord=order.data();
         for(int i=0;i<ns;++i) ++cnt[st[i].length];
         for(size_t i=1;i<=longest;++i) cnt[i]+=cnt[i-1];
         for(int i=0;i<ns;++i) ord[--cnt[st[i].length]]=i;

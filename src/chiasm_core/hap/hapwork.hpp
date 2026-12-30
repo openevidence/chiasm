@@ -7,9 +7,21 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <vector>
 
 namespace hap {
+inline void release_unused_pages() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 // Read size is a cost estimate, never an observation filter. Indexed BAM
 // chunks use virtual offsets. A CRAM index supplies no such estimate;
 // all tasks then have equal weight and are dispatched in request order.
@@ -26,18 +38,53 @@ inline Charge volume(samFile* fp,hts_idx_t* idx,int tid,std::int64_t lo,std::int
     return std::max<Charge>(1,n);
 }
 
-// Non-blocking heavy-first memory-packing dispatcher:
-//  - Starts the heaviest remaining chunk when live == 0 (or whenever it fits
-//    in target - live), pairing heavy chunks early with light chunks.
-//  - Never holds a worker idle: if no chunk fits in target - live, dispatches
-//    the smallest remaining chunk.
+// While the remaining capacity cannot accommodate another whole chart,
+// idle workers can process independent likelihood windows of a chart
+// already in memory. The worker keeps its own scratch and file handles.
+class Fitter;
+using Workers=std::vector<std::unique_ptr<Fitter>>;
 class Dispatch {
     std::mutex mu;
     std::multimap<Charge,size_t> queue;
-    long double target=0,live=0;
+    long double target=0,live=0,resident=0;
+    size_t outstanding=0; // termination never depends on rounded volume
+    struct Batch {
+        std::function<void(Workers&,size_t)> process;
+        size_t n,next=0,active=0;
+        std::exception_ptr failure{};
+        bool waiting()const{return next<n && !failure;}
+    };
+    std::vector<Batch*> batches;
+    std::condition_variable changed;
+    bool stopped=false;
+    void assist(Batch& batch,Workers& worker,std::unique_lock<std::mutex>& hold){
+        const size_t k=batch.next++;
+        ++batch.active;
+        hold.unlock();
+        std::exception_ptr error;
+        try{batch.process(worker,k);}catch(...){error=std::current_exception();}
+        hold.lock();
+        if(error && !batch.failure)batch.failure=error;
+        if(!--batch.active && !batch.waiting())changed.notify_all();
+    }
+    // A whole generation of the working set has become available for
+    // reuse. Return free pages, including pages trapped behind a later
+    // live object, without holding the ticket mutex.
+    long double retired=0;
+    bool returning=false;
     void restore(Charge x) {
+        {
+            std::lock_guard guard(mu);
+            live=--outstanding?live-x:0;
+            changed.notify_all();
+            retired+=x;
+            if(returning || retired<target)return;
+            retired=0;
+            returning=true;
+        }
+        release_unused_pages();
         std::lock_guard guard(mu);
-        live-=x;
+        returning=false;
     }
 public:
     explicit Dispatch(const std::vector<Charge>& work,int threads) {
@@ -49,9 +96,11 @@ public:
             sum+=n;
             square+=static_cast<long double>(n)*n;
         }
+        // One largest chart plus one average chart per other worker.
+        if(sum>0)resident=target+std::ceil(std::max(0,threads-1)*sum/work.size());
         if(sum>0) target=std::max(target,std::ceil(std::max(1,threads)*square/sum));
     }
-    void abort() {}
+    void abort(){std::lock_guard hold(mu);stopped=true;changed.notify_all();}
     struct Ticket {
         Dispatch& host;
         size_t index;
@@ -61,20 +110,38 @@ public:
         ~Ticket(){if(cost)host.restore(cost);}
         explicit operator bool()const{return cost!=0;}
     };
-    Ticket take(){
-        std::lock_guard hold(mu);
-        if(queue.empty()) return {*this,0,0};
-        const long double space=target-live;
-        auto it=queue.begin();
-        if(live<=0.0L) {
-            it=std::prev(queue.end());
-        } else if(space>=it->first) {
-            it=space>=queue.rbegin()->first ? std::prev(queue.end()) :
-               std::prev(queue.upper_bound(static_cast<Charge>(space)));
+    template<class Process>
+    void windows(Workers& local,size_t n,Process process){
+        if(n==0)return;
+        Batch batch{std::move(process),n};
+        std::unique_lock hold(mu);
+        batches.push_back(&batch);
+        changed.notify_all();
+        while(batch.waiting())assist(batch,local,hold);
+        // New entrants can no longer join this batch. A borrowed worker
+        // always returns before the owner retires the underlying reads.
+        batches.erase(std::find(batches.begin(),batches.end(),&batch));
+        changed.wait(hold,[&]{return !batch.active;});
+        if(batch.failure)std::rethrow_exception(batch.failure);
+    }
+    Ticket take(Workers* local=nullptr){
+        std::unique_lock hold(mu);
+        for(;;) {
+            if(stopped || (queue.empty() && (!local||!outstanding)))return {*this,0,0};
+            const long double space=(local?resident:target)-live;
+            if(!queue.empty() && (!local || !outstanding || space>=queue.begin()->first)) {
+                auto it=queue.begin();
+                if(!outstanding || space>=queue.rbegin()->first)it=std::prev(queue.end());
+                else if(space>=it->first)it=std::prev(queue.upper_bound(static_cast<Charge>(space)));
+                auto [cost,i]=*it;
+                ++outstanding;live+=cost;queue.erase(it);
+                return {*this,i,cost};
+            }
+            Batch* available=nullptr;
+            for(auto* b:batches)if(b->waiting()){available=b;break;}
+            if(available)assist(*available,*local,hold);
+            else changed.wait(hold);
         }
-        auto [cost,i]=*it;
-        live+=cost; queue.erase(it);
-        return {*this,i,cost};
     }
 };
 } // namespace hap

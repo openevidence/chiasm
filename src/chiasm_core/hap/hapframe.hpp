@@ -1,6 +1,8 @@
 #pragma once
 #include "hapcall.hpp"
 #include "hapends.hpp"
+#include <list>
+#include <mutex>
 
 namespace hap {
 struct Files {
@@ -10,21 +12,28 @@ struct Files {
     }
     samFile* fp = nullptr;
     bam_hdr_t* hdr = nullptr;
+    // BAM iterators only query the already built index. A CRAM index
+    // is tied to its stream and is never borrowed by another reader.
+    using Index = std::shared_ptr<hts_idx_t>;
+    Index index;
     hts_idx_t* idx = nullptr;
+    Index reusable() const { return fp && fp->format.format==::bam ? index : Index{}; }
     faidx_t* fai = nullptr;
-    void open(const std::string& bam, const std::string& ref) {
+    void open(const std::string& bam, const std::string& ref, const Index& shared={}) {
         fp = sam_open(bam.c_str(), "r");
         if (!fp) throw std::runtime_error("cannot open " + bam);
         hts_set_fai_filename(fp, ref.c_str());
         hdr = sam_hdr_read(fp);
         if (!hdr) throw std::runtime_error("cannot read the header of " + bam);
-        idx = sam_index_load(fp, bam.c_str());
+        if (shared && fp->format.format==::bam) index=shared;
+        else index.reset(sam_index_load(fp, bam.c_str()),&hts_idx_destroy);
+        idx=index.get();
         if (!idx) throw std::runtime_error("no index for " + bam);
         fai = fai_load(ref.c_str());
         if (!fai) throw std::runtime_error("no fasta index for " + ref);
     }
     ~Files() {
-        if (idx) hts_idx_destroy(idx);
+        index.reset();
         if (hdr) bam_hdr_destroy(hdr);
         if (fp) sam_close(fp);
         if (fai) fai_destroy(fai);
@@ -41,6 +50,15 @@ struct Frame {
     bool flip = false;
     struct Source {
         std::string bam,ref;
+        Files::Index index{};
+        // Each stream has a mutable file cursor. Lend it to only one
+        // secondary query at a time. The pool, like the endpoint facts,
+        // belongs to the open input, not to a thread or a pathname.
+        struct Readers {
+            std::mutex lock;
+            std::list<std::unique_ptr<Files>> idle;
+        };
+        std::shared_ptr<Readers> readers=std::make_shared<Readers>();
         std::shared_ptr<Endpoints> endpoints=std::make_shared<Endpoints>();
     };
     std::shared_ptr<const Source> source{};

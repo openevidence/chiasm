@@ -196,7 +196,9 @@ class Genotypes {
                     }
                 }
             };
+#ifdef _OPENMP
             #pragma omp taskloop shared(add_line) grainsize(1) if(active>1)
+#endif
             for (size_t j=0;j<active;++j) add_line(j);
             for (size_t j=0;j<active;++j) {
                 long double s=0.;
@@ -311,7 +313,9 @@ class Genotypes {
             };
             if (stripes == 1) update(0);
             else {
+#ifdef _OPENMP
                 #pragma omp taskloop shared(update) grainsize(1)
+#endif
                 for (size_t part = 0; part < stripes; ++part) update(part);
             }
             long double sum = 0.;

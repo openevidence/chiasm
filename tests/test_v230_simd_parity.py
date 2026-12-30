@@ -5,10 +5,10 @@ on randomized inputs (including tail lengths, N bases, non-unit gap/own weights,
 edge-case alignments):
   1. chiasm::paths::Grid<EditLaw> & Grid<ContigLaw> (scalar vs AVX2 vs AVX-512BW)
   2. chiasm::letters::Plane (direct vs AVX2 dense) & chiasm::letters::shared
-  3. chiasm::junction::Prefixes (direct vs popcnt hardware vs AVX-512 vpopcntdq packets)
+  3. chiasm::junction::fragment::WordDistances vs scalar bit-plane counts
   4. hap::transit_<Exit> vs hap::chain_ + exits_ + step_ (with non-unit own/gap!)
   5. hap::relevel_ vs hap::active_levels (AVX2)
-  6. hap::Engine::base_errors_avx2 vs scalar reference
+  6. hap::Engine::align_levels and LevelBook lookup vs scalar reference
 """
 from __future__ import annotations
 
@@ -116,29 +116,48 @@ int main() {
 #endif
     }
 
-    // 3. Prefixes direct vs popcnt vs AVX-512 vpopcntdq
+    // 3. Exact substitution distances, including ties at the allowed limit.
     {
+        using namespace chiasm::junction::fragment;
         std::string ref(400, 'A');
         for (char& c : ref) c = "ACGTN"[rng() % 5];
-        chiasm::junction::Packed pk(ref);
-        chiasm::junction::fragment::Prefixes pf;
-        for (size_t i = 0; i + 128 <= ref.size(); i += 7) pf.add(pk, i);
+        std::vector<chiasm::junction::Packed> text;
+        text.emplace_back(ref);
+        std::vector<WordDistances::Source> words;
+        for (size_t i = 0; i + 128 <= ref.size(); i += 7) words.push_back({0, int(i)});
+        chiasm::ChannelModel cm;
         for (int r = 0; r < 16; ++r) {
             std::string q = ref.substr((r * 13) % 200, 128);
             for (int k = 0; k < 4; ++k) q[rng() % 128] = "ACGT"[rng() % 4];
             auto a = chiasm::letters::Plane::direct(std::string_view(q).substr(0, 64));
             auto b = chiasm::letters::Plane::direct(std::string_view(q).substr(64, 64));
-            pf.hits.clear(); pf.direct(a, b, 6); auto h0 = pf.hits;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            if (__builtin_cpu_supports("popcnt")) {
-                pf.hits.clear(); pf.hardware(a, b, 6); if (pf.hits != h0) ++errs;
+            const int known = std::popcount(a.known) + std::popcount(b.known);
+            std::vector<int> dist;
+            for (const auto& word : words) {
+                auto [x, y] = text[0].planes(word.start);
+                auto [u, v] = text[0].planes(word.start + 64);
+                dist.push_back(std::popcount(((x ^ a.low) | (y ^ a.high)) & a.known) +
+                               std::popcount(((u ^ b.low) | (v ^ b.high)) & b.known));
             }
-#if defined(__AVX512VPOPCNTDQINTRIN_H_INCLUDED) || defined(__AVX512VPOPCNTDQINTRIN_H)
-            if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vpopcntdq")) {
-                pf.hits.clear(); pf.packets(a, b, 6); if (pf.hits != h0) ++errs;
+            const int best = *std::min_element(dist.begin(), dist.end());
+            Templates data;
+            data.reads.push_back({q, 30, false, false, {}});
+            const Reliability law(cm, known, 0, 1., 0.);
+            for (int limit : {6, known}) {
+                std::vector<double> confidence(1);
+                std::vector<std::pair<int, int>> expected, got;
+                for (int j = 0; j < (int)dist.size(); ++j)
+                    if (dist[j] <= limit) expected.emplace_back(j, dist[j] - best);
+                // Reliability at six must retain exactly six; zero accepts
+                // every count, so the full unscreened panel is checked too.
+                const double tol = limit == known ? 0. : law.value[limit];
+                WordDistances solve(cm, 1., tol, limit, text, words, data, 128, {0}, confidence,
+                    [&](int j, int read, int excess) {
+                        if (read != 0) ++errs;
+                        got.emplace_back(j, excess);
+                    });
+                if (got != expected || confidence[0] != (best <= limit ? law.value[best] : 0.)) ++errs;
             }
-#endif
-#endif
         }
     }
 
@@ -189,7 +208,7 @@ int main() {
 #endif
     }
 
-    // 6. hap::Engine::base_errors_avx2 vs scalar
+    // 6. hap::Engine::align_levels and LevelBook lookup vs scalar
     {
         constexpr int PITCH = (94 + 3) / 4;
         std::vector<int> words((4096 + 1) * PITCH, 0);
@@ -207,16 +226,39 @@ int main() {
             auto a0 = d0, a1 = d1;
             for (int j = 0; j < N; ++j) {
                 int k = X[j], c = sq[j];
-                if (k < 0 || c > 3) continue;
-                int key = 1 + (k << 2) + (c ^ sx);
+                // The first row is the unmodified quality at missing contexts.
+                int key = k < 0 || c > 3 ? 0 : 1 + (k << 2) + (c ^ sx);
                 int q = qq[j];
                 uint32_t w = std::bit_cast<uint32_t>(words[key * PITCH + (q >> 2)]);
                 a0[j] = uint8_t((w >> (8 * (q & 3))) & 255u);
             }
+            hap::LevelBook book;
+            book.code = words;
+            book.fw = book.rv = X;
+            book.wb = 0; book.we = N;
+            for (int q = 0; q < 94; ++q)
+                book.level[q] = uint8_t(std::bit_cast<uint32_t>(words[q >> 2]) >> (8 * (q & 3)));
+            for (int j = 0; j < N; ++j)
+                if (a0[j] != book(j, sq[j], qq[j], sx != 0)) ++errs;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            if (__builtin_cpu_supports("avx2")) {
-                hap::Engine::base_errors_avx2(a1.data(), sq.data(), qq.data(), X.data(), N, sx, words.data(), PITCH);
+            if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2")) {
+                hap::Rd row;
+                row.s = {sq.data(), N};
+                row.q = {qq.data(), N};
+                row.rev = sx != 0;
+                hap::Engine::align_levels(a1.data(), row, book, X.data(), 0, N);
                 if (a0 != a1) ++errs;
+                // A packed subinterval starts and stops inside a vector.
+                std::vector<uint8_t> buf(N);
+                for (int j = 0; j < N; ++j) buf[j] = (qq[j] % 64) * 4 + sq[j] % 4;
+                row.s = {buf.data(), N, 3};
+                row.q = {buf.data(), N, 2};
+                a1 = d1;
+                hap::Engine::align_levels(a1.data(), row, book, X.data() + 1, 1, N - 2);
+                for (int j = 1; j < N - 1; ++j)
+                    if (a1[j] != book(j, sq[j] % 4, qq[j] % 64, row.rev)) ++errs;
+                if (a1.front() != d1.front() || a1.back() != d1.back()) ++errs;
             }
 #endif
         }
@@ -276,7 +318,9 @@ int main() {
         md.go_base = 5e-4; md.ge = 0.2; md.laws = 1;
         for (int q = 0; q < 94; ++q) md.eq[q] = std::pow(10.0, -std::max(2, q) / 10.0);
         hap::Layer lay;
-        lay.all(C, md); // initializes law/hit/miss/G tables for C
+        lay.all(C, md); // initializes law and base scores
+        // Direct calls to walk, unlike all(), do not open the reference window.
+        lay.reference.begin(md, C.rb, C.tr_of);
         // Create 16 independent reads with SNPs/1-2bp indels inside [140, 210]
         C.rd.resize(16);
         for (int k = 0; k < 16; ++k) {
@@ -292,10 +336,12 @@ int main() {
                 qq.push_back(uint8_t(20 + (k % 15)));
                 if (i == 82 && (k % 4 == 0)) { sq.push_back(0); qq.push_back(25); } // 1-bp ins in HP
             }
-            r.s = C.store.take<uint8_t>(sq.size());
-            r.q = C.store.take<uint8_t>(qq.size());
-            std::copy(sq.begin(), sq.end(), r.s.data());
-            std::copy(qq.begin(), qq.end(), r.q.data());
+            auto sq_buf = C.store.take<uint8_t>(sq.size());
+            r.s = {sq_buf.data(), (uint32_t)sq_buf.size()};
+            auto qq_buf = C.store.take<uint8_t>(qq.size());
+            r.q = {qq_buf.data(), (uint32_t)qq_buf.size()};
+            std::copy(sq.begin(), sq.end(), sq_buf.data());
+            std::copy(qq.begin(), qq.end(), qq_buf.data());
             r.pos = C.wb + 30; r.end = C.wb + 120; r.qb = 0; r.qe = (int)sq.size();
         }
         std::vector<hap::Layer::Window> w0(16);
@@ -357,13 +403,15 @@ int main() {
                 auto& r = C.rd[k];
                 r.rev = (k & 1); r.w = 0.99;
                 int len = 60 + (k % 17);
-                r.s = C.store.take<uint8_t>(len);
-                r.q = C.store.take<uint8_t>(len);
+                auto sq_buf = C.store.take<uint8_t>(len);
+                r.s = {sq_buf.data(), (uint32_t)len};
+                auto qq_buf = C.store.take<uint8_t>(len);
+                r.q = {qq_buf.data(), (uint32_t)len};
                 int start = 10 + (k % 30);
                 for (int i = 0; i < len; ++i) {
                     uint8_t b = (r2() % 19 == 0) ? uint8_t(r2() % 5) : C.rb[start + i];
-                    r.s[i] = b;
-                    r.q[i] = uint8_t(8 + (r2() % 35));
+                    sq_buf[i] = b;
+                    qq_buf[i] = uint8_t(8 + (r2() % 35));
                 }
                 r.m = C.store.take<hap::Blk>(1);
                 r.m[0] = {C.wb + start, 0, len};
@@ -395,9 +443,13 @@ int main() {
         }
         e_sc.pileup(C_sc);
         for (size_t k = 0; k < C_vec.rd.size(); ++k) {
-            if (C_vec.rd[k].z.size() != C_sc.rd[k].z.size()) { ++errs; continue; }
-            for (size_t i = 0; i < C_vec.rd[k].z.size(); ++i)
-                if (C_vec.rd[k].z[i] != C_sc.rd[k].z[i]) ++errs;
+            const auto& packed = C_vec.rd[k];
+            const auto& dense = C_sc.rd[k].z;
+            if (packed.s.size() != dense.size()) { ++errs; continue; }
+            std::vector<uint8_t> z(dense.size());
+            packed.decode(0, (int)z.size(), z.data());
+            for (size_t i = 0; i < z.size(); ++i)
+                if (z[i] != dense[i] || packed.level(i) != dense[i]) ++errs;
         }
     }
 

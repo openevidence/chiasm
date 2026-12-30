@@ -15,17 +15,146 @@ template<int W> struct LayerVectors;
 template<> struct LayerVectors<1> { typedef int Code __attribute__((vector_size(4))); typedef float Score __attribute__((vector_size(4))); };
 template<> struct LayerVectors<8> { typedef int Code __attribute__((vector_size(32))); typedef float Score __attribute__((vector_size(32))); };
 template<> struct LayerVectors<16> { typedef int Code __attribute__((vector_size(64))); typedef float Score __attribute__((vector_size(64))); };
+// An ordered position stream. One word covers exactly 64 bases. It
+// specifies membership, never order of floating-point additions.
+struct Positions {
+    static constexpr unsigned width=std::numeric_limits<uint64_t>::digits;
+    template<typename Emit>
+    static void each(uint64_t bits,int origin,Emit emit){
+        while(bits){
+            const int i=std::countr_zero(bits);
+            emit(origin+i);
+            bits&=bits-1;
+        }
+    }
+    std::vector<uint64_t> flags;
+    void reset(size_t n){flags.assign((n+width-1)/width,0);}
+    void mark(unsigned p){flags[p/width]|=uint64_t(1)<<(p%width);}
+    template<typename Emit>
+    void interval(int a,int b,Emit emit) const {
+        if(a>=b)return;
+        // a is nonnegative and b is exclusive. Do not shift by 64.
+        for(unsigned t=a/width;t<=(unsigned(b)-1)/width;++t){
+            unsigned p=t*width;
+            uint64_t mask=flags[t];
+            if(!mask)continue;
+            if(p<unsigned(a))mask&=~uint64_t(0)<<(unsigned(a)-p);
+            if(p+width>unsigned(b))mask&=~uint64_t(0)>>(p+width-unsigned(b));
+            each(mask,int(p),emit);
+        }
+    }
+    template<typename Emit>
+    static void differences_scalar(Letters r,int i,const uint8_t* f,int n,Emit emit){
+        for(int j=0;j<n;++j){
+            const int c=r[i+j],z=f[j];
+            if(c!=z && c<4 && z<4)emit(j);
+        }
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    template<typename Emit>
+    __attribute__((target("avx512f,avx512bw")))
+    static void differences_wide(Letters r,int i,const uint8_t* f,int n,Emit emit){
+        static_assert(width==sizeof(__m512i));
+        const auto strip=_mm512_set1_epi8(r.mask),last=_mm512_set1_epi8(3);
+        for(int j=0;j<n;){
+            const int take=std::min(n-j,int(width));
+            const uint64_t active=~uint64_t(0)>>(width-take);
+            const auto x=_mm512_and_si512(strip,_mm512_maskz_loadu_epi8(active,r.p+i+j));
+            const auto y=_mm512_maskz_loadu_epi8(active,f+j);
+            each(_mm512_cmpneq_epi8_mask(x,y)&_mm512_cmple_epu8_mask(_mm512_max_epu8(x,y),last),j,emit);
+            j+=take;
+        }
+    }
+#endif
+    template<typename Emit>
+    static void differences(Letters r,int i,const uint8_t* f,int n,Emit emit){
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if(!r.hidden && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")){
+            differences_wide(r,i,f,n,emit);
+            return;
+        }
+#endif
+        differences_scalar(r,i,f,n,emit);
+    }
+};
+// A requested base belongs to at most a three-base run or a four- or
+// five-base alternating word; longer tracts have their own law. Add an
+// extra base on both sides to reject any truncated longer motif. The
+// leftmost loss uses one more predecessor. Word flanks and tract masks
+// are always read at their true coordinates in the full window.
+struct ReferencePrices {
+    struct Logs {float lose,stay,on,before,behind;};
+    static constexpr int width=std::numeric_limits<uint64_t>::digits;
+    std::array<std::unique_ptr<Logs[]>,2> tape;
+    std::array<std::vector<uint8_t>,2> present;
+    const Model* source=nullptr;
+    const uint8_t* bases=nullptr;
+    const int* mask=nullptr;
+    int length=0;
+    double raw_lose=0,raw_stay=0;
+    Logs normal{};
+    void begin(const Model& md,const std::vector<uint8_t>& sequence,const std::vector<int>& excluded){
+        source=&md;bases=sequence.data();mask=excluded.data();length=int(sequence.size());
+        raw_lose=std::sqrt(md.go_base);raw_stay=1-2*md.go_base;
+        const float any=Words::logarithm(md.go_base/4);
+        normal={Words::logarithm(raw_lose),Words::logarithm(raw_stay),Words::logarithm(md.ge),any,any};
+        for(int z:{0,1}){
+            tape[z].reset(new Logs[length]);
+            present[z].assign((sequence.size()+width-1)/width,0);
+        }
+    }
+    void decode(int lo,int hi,int rev){
+        auto* out=tape[rev].get();
+        std::fill(out+lo,out+hi,normal);
+        const auto& md=*source;
+        if(!md.words.known())return;
+        const int extent=std::max(Words::RUN,tract_min_len(2)-1);
+        const int low=lo-(lo>0),a=std::max(0,low-extent);
+        const int b=hi+std::min(length-hi,extent);
+        std::array<double,width+1> losses;
+        std::array<double,width> stays;
+        std::fill_n(losses.data(),hi-low,raw_lose);
+        std::fill_n(stays.data(),hi-lo,raw_stay);
+        each_short(bases+a,b-a,[&](int from,int to,int u){
+            const int s=from+a,e=to+a;
+            if(e<=low || s>=hi)return;
+            for(int i=s;i<e;++i)if(mask[i]>=0)return;
+            const int w=Words::at(bases,length,s,e,u,rev);
+            if(w<0)return;
+            if(u==1){
+                const auto x=md.words.run(w,e-s,md.go_base,md.ge);
+                for(int i=std::max(low,s);i<std::min(hi,e);++i){
+                    losses[i-low]=x.lose;
+                    if(i<lo)continue;
+                    stays[i-lo]=x.stay;
+                    out[i].lose=x.ll;out[i].stay=x.ls;out[i].before=x.lb;
+                    if(i==s)out[i].behind=x.lb;
+                }
+            }else{
+                const auto x=md.words.pair(w,e-s);
+                for(int i=std::max(lo,s);i<std::min(hi,e);++i){
+                    stays[i-lo]*=x.factor;
+                    out[i].stay=Words::logarithm(stays[i-lo]);
+                    if(i>s)out[i].on=Words::logarithm(x.extension(md.ge,losses[i-low-1],losses[i-low]));
+                }
+            }
+        });
+    }
+    const Logs* request(int first,int last,int rev){
+        for(int i=first/width;i<last/width+(last%width!=0);++i)if(!present[rev][i]){
+            const int lo=i*width;
+            decode(lo,lo+std::min(length-lo,width),rev);
+            present[rev][i]=1;
+        }
+        return tape[rev].get();
+    }
+};
 class Layer {
     static constexpr int BAND = 8;   // diagonals on either side of those that the first alignment used
     static constexpr int WALL = 50;  // longer gaps stay where they are
     static constexpr float NO = -1e30f, TIE = 1e-4f;
     static constexpr double LONG = 0.8;  // the lengths of changes of the sample fall about as slowly (see gap_law)
-    // Logarithms. lose, stay, on: see Gaps; before, behind: a base is gained at the edge that is like the one before it, or like the one behind
-    struct Logs {
-        std::vector<float> lose, stay, on, before, behind;
-    };
-    std::array<Logs, 2> L;
-    std::array<Gaps, 2> G;
+    ReferencePrices reference;
     // end of a gap; a base gained that is like none beside it; one more. The same for changes of the sample: a loss, a gain, one more of either
     float gx = 0, any = 0, again = 0, cut = 0, put = 0, cuts = 0, puts = 0;
     std::array<float, 94> hit{}, miss{};  // a base that agrees with the sample, and one that does not, by quality
@@ -37,7 +166,7 @@ class Layer {
         int i, k, s, j;
         uint8_t from;
     };
-    const float* shown(const Model& md, const Tract& t, const std::vector<uint8_t>& b, bool rev) const {
+    const float* shown(const Model& /*md*/, const Tract& t, const std::vector<uint8_t>& b, bool rev) const {
         const int c = slip_class(t.u, unit_code(b.data(), t), rev), n = std::min(KC - 1, (t.e - t.s) / t.u);
         return &law[(size_t)(c * KC + n) * NQB * (KC + KD)];
     }
@@ -265,7 +394,7 @@ class Layer {
     }
 
     template<int W>
-    void arrange(const ChunkData& C, Window* const* batch, Tile<W>& b) const {
+    void arrange(const ChunkData& C, Window* const* batch, Tile<W>& b) {
         b.rows = b.cols = b.lo = b.hi = 0;
         for (int a = 0; a < W; ++a) {
             auto& q = *batch[a];
@@ -301,19 +430,17 @@ class Layer {
                 pe[j] = pe[j - 1] + err[t];
             }
             const int o = q.a - C.wb;
-            auto& z = L[r.rev];
+            const auto* z=reference.request(std::max(0,o-1),std::min(int(C.rb.size()),o+q.n()+1),r.rev);
             for (int i = 0; i <= q.n(); ++i) {
                 auto& v = b.edge[i];
                 const int p = o + i;
                 v.left[a] = p > 0 ? int(C.rb[p - 1]) : -1;
                 v.right[a] = p < int(C.rb.size()) ? int(C.rb[p]) : -1;
                 if (p > 0) {
-                    v.stay[a] = z.stay[p - 1];
-                    v.lose[a] = z.lose[p - 1];
-                    v.on[a] = z.on[p - 1];
-                    v.before[a] = z.before[p];
+                    const auto& c=z[p-1];
+                    v.stay[a]=c.stay;v.lose[a]=c.lose;v.on[a]=c.on;v.before[a]=c.before;
                 }
-                if (v.right[a] >= 0) v.behind[a] = z.behind[p];
+                if(v.right[a]>=0)v.behind[a]=z[p].behind;
             }
             auto t0 = std::lower_bound(C.tr.begin(), C.tr.end(), o, [](const Tract& t, int p) { return t.s < p; });
             auto t1 = t0;
@@ -547,7 +674,15 @@ class Layer {
         bool wide() const { return std::max(b - a, qb - qa) > WALL; }
     };
     std::vector<Diff> diffs;
-    void plan(ChunkData& C, const Model& md, Rd& r) {
+public:
+    void clear_scratch() {
+        work.clear(); work.shrink_to_fit();
+        path.clear(); path.shrink_to_fit();
+        out.clear(); out.shrink_to_fit();
+        diffs.clear(); diffs.shrink_to_fit();
+    }
+private:
+    void plan(ChunkData& C, const Model& /*md*/, Rd& r) {
         const int W = (int)C.rb.size();
         diffs.clear();
         // where the runs and the repeats begin that end at the edge p or hold it, and where those end that begin there
@@ -570,10 +705,11 @@ class Layer {
         };
         for (size_t k = 0; k < r.m.size(); ++k) {
             const Blk& x = r.m[k];
-            for (int i = std::max(0, C.wb - x.r); i < x.len && x.r + i < C.we; ++i) {
-                const int c = r.s[x.q + i], z = C.rb[x.r + i - C.wb];
-                if (c != z && c < 4 && z < 4) note(x.r + i, x.r + i + 1, x.q + i, x.q + i + 1);
-            }
+            const int a=std::max(0,C.wb-x.r),b=std::min(x.len,C.we-x.r);
+            if(a<b)Positions::differences(r.s,x.q+a,C.rb.data()+(x.r+a-C.wb),b-a,[&](int j){
+                const int i=j+a;
+                note(x.r+i,x.r+i+1,x.q+i,x.q+i+1);
+            });
             if (k + 1 < r.m.size()) note(x.r + x.len, r.m[k + 1].r, x.q + x.len, r.m[k + 1].q);
         }
         if (diffs.size() < 2) return;
@@ -665,29 +801,25 @@ class Layer {
                 miss[q] = ln(e / 3 + (1 - e) * md.pi_snp / 3);
             }
         }
-        price(md, C.rb, C.tr, G);
-        for (int z : {0, 1}) {
-            auto to = [&](const std::vector<double>& x, std::vector<float>& y, double more) {
-                y.resize(x.size());
-                double was = -1;
-                float l = 0;
-                for (size_t i = 0; i < x.size(); ++i) {
-                    if (x[i] != was) was = x[i], l = ln(was + more);
-                    y[i] = l;
-                }
-            };
-            to(G[z].lose, L[z].lose, 0);
-            to(G[z].stay, L[z].stay, 0);
-            to(G[z].on, L[z].on, 0);
-            to(G[z].left, L[z].before, md.go_base / 4);
-            to(G[z].right, L[z].behind, md.go_base / 4);
+        reference.begin(md,C.rb,C.tr_of);
+        // A whole read owns all its windows. No other read is modified
+        // by stitching, and no subsequent plan inspects a previous read.
+        // Flush the pending shape packs once a source extent is covered.
+        for(size_t start=0,stop;start<C.rd.size();start=stop){
+            work.clear();path.clear();
+            size_t span=0;
+            stop=start;
+            do{
+                auto& r=C.rd[stop++];
+                if(mc<0 || r.mc==mc)plan(C,md,r);
+                span+=r.s.size();
+            }while(stop<C.rd.size() && span<Store::extent);
+            align(C,md);
+            for(size_t next=0;next<work.size();)stitch(C,*work[next].read,next);
         }
-        work.clear();
-        path.clear();
-        for (auto& r : C.rd)
-            if (mc < 0 || r.mc == mc) plan(C, md, r);
-        align(C, md);
-        for (size_t next = 0; next < work.size();) stitch(C, *work[next].read, next);
+        reference={};
+        decltype(work)().swap(work);
+        decltype(path)().swap(path);
     }
 };
 }  // namespace hap

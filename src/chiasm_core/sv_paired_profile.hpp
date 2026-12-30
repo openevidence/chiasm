@@ -1,4 +1,6 @@
 #pragma once
+#include <bit>
+#include <memory>
 #include "sv_charts.hpp"
 #include "sv_paired_emission.hpp"
 
@@ -27,10 +29,19 @@ private:
     const Measurements& data;
     std::vector<int> rows;
     std::vector<double> reference;
+    // A leaf already exists as a complete row of observations. When
+    // every column of a join comes from one child its row is already
+    // the requested maximum, too. Only a mixed join owns new data.
+    struct Envelope {
+        const double* value=nullptr;
+        bool compact=false;
+        double at(size_t k,int t) const { return value[compact?k:size_t(t)]; }
+    };
     struct Node {
         int start,width,left=-1,right=-1;
-        std::vector<double> maximum;
         double high=0.;
+        Envelope maximum;
+        std::unique_ptr<double[]> mix;
     };
     struct Tree {
         const Pairs& pairs;
@@ -50,11 +61,10 @@ private:
             auto& u=nodes.emplace_back();
             u.start=start;
             u.width=n;
-            u.maximum.resize(pairs.rows.size());
             if(n==1) {
                 const int i=ids[start];
                 u.high=pairs.data.offset[i];
-                for(size_t t=0;t<pairs.rows.size();++t) u.maximum[t]=pairs.data.mass[i][pairs.rows[t]];
+                u.maximum={pairs.data.mass[i].data(),false};
             } else {
                 const int h=n/2;
                 u.left=build(start,h);
@@ -62,7 +72,20 @@ private:
                 const auto& a=nodes[u.left];
                 const auto& b=nodes[u.right];
                 u.high=std::max(a.high,b.high);
-                for(size_t t=0;t<u.maximum.size();++t) u.maximum[t]=std::max(a.maximum[t],b.maximum[t]);
+                const auto& rows=pairs.rows;
+                bool first=true,second=true;
+                for(size_t k=0;k<rows.size() && (first || second);++k) {
+                    const double x=a.maximum.at(k,rows[k]),y=b.maximum.at(k,rows[k]);
+                    if(x<y) first=false;
+                    else if(std::bit_cast<uint64_t>(x)!=std::bit_cast<uint64_t>(y)) second=false;
+                }
+                if(first || second) u.maximum=first?a.maximum:b.maximum;
+                else {
+                    u.mix=std::make_unique_for_overwrite<double[]>(rows.size());
+                    for(size_t k=0;k<rows.size();++k)
+                        u.mix[k]=std::max(a.maximum.at(k,rows[k]),b.maximum.at(k,rows[k]));
+                    u.maximum={u.mix.get(),true};
+                }
             }
             return k;
         }
@@ -72,7 +95,7 @@ private:
         double total=std::abs(q)+std::abs(u.high)+std::abs(v.high);
         for(size_t k=0;k<rows.size();++k) {
             int t=rows[k];
-            double x=u.maximum[k]+v.maximum[k];
+            double x=u.maximum.at(k,t)+v.maximum.at(k,t);
             if(x==2.*data.mass[0][t]) continue;
             double d=std::log((data.background[t]+x)/reference[t]);
             q+=d;

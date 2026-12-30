@@ -47,6 +47,18 @@ struct Feats : Feat {
 struct Descent {
     double turn = 0, born = NEG;
 };
+// What some of the cells of a tumour have, but not the healthy ones. none: Phred-scaled chance that no cell has it, or the healthy ones as well; alien:
+// log-odds that the reads which show it come from a foreign copy, if that is as likely as a change; stands: how much likelier the reads of both persons are if
+// a like share of them shows it in the healthy cells, whatever the cause; ft: the reads that show it, and all others; part: chances of the share of the copies
+// that have changed, on the grid of Growth::U
+struct Renewed {
+    static constexpr int NU = 12;
+    double none = 0, alien = 0, stands = -60;
+    Feats ft;
+    std::array<double, NU> part{};
+    // chance that it is there
+    double sure() const { return -std::expm1(-0.1 * 2.302585092994046 * none); }
+};
 struct Call {
     int tid = 0;
     int32_t pos = 0;  // 0-based VCF position
@@ -64,6 +76,7 @@ struct Call {
     int place = -1;
     std::vector<int> ad;
     Descent descent;
+    std::vector<Renewed> grown;  // of a tumour, for every alternative
 };
 // log-probabilities to the Phred scale of the VCF format
 inline std::vector<int> phred(const std::vector<double>& v) {
@@ -325,7 +338,13 @@ struct Hot {
             s[x.rev] += x.h;
         }
     }
-    double lr(double b) const { return lse(stray(s[0], k[0], n[0], b), stray(s[1], k[1], n[1], b)) - std::log(2.0); }
+    double one(double b) const { return lse(stray(s[0], k[0], n[0], b), stray(s[1], k[1], n[1], b)) - std::log(2.0); }
+    double both(double b) const { return k[0] > 0 && k[1] > 0 ? stray(s[0] + s[1], k[0] + k[1], n[0] + n[1], b) : NEG; }
+    double lr(double b, double p_both = 0.0) const {
+        const double o = one(b);
+        if (!(p_both > 0) || !(k[0] > 0 && k[1] > 0)) return o;
+        return lse(std::log1p(-p_both) + o, std::log(p_both) + both(b));
+    }
 };
 // log evidence (relative to all-ref) that alt support is confined to one suspicious read subset: [0] one strand, [1] ends of the reads, [2] one
 // molecule family, [3] reads that align only in part, [4] a small unstructured fraction, [5] errors of an error-prone place
@@ -340,6 +359,12 @@ inline const std::array<double, NSTR>& strengths() {
     }();
     return c;
 }
+// the number of the strength next to the share of the reads that show the alternative
+inline int strength(const std::vector<ObsR>& o) {
+    double k = 0, n = 0;
+    for (auto& x : o) n += x.w, k += x.d > 0 ? x.w : 0;
+    return n > 0 ? std::clamp((int)(NSTR * std::asin(std::sqrt(std::clamp(k / n, 0.0, 1.0))) / 1.5707963267948966), 0, NSTR - 1) : 0;
+}
 // its reach runs in octaves from four bases to a quarter of a read
 inline int reaches(int span) {
     int n = 0;
@@ -350,7 +375,7 @@ inline int reaches(int span) {
 // strand; cell, row: the evidence for each of them
 inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, double b_stray, double b_hot, double apart,
                                          const std::vector<double>& lend, const std::array<double, NSTR>& side, std::vector<float>* cell = nullptr,
-                                         std::array<float, NSTR>* row = nullptr) {
+                                         std::array<float, NSTR>* row = nullptr, double hot_both = 0.0) {
     const auto& CQ = strengths();
     const auto fams = families((int)o.size(), [&](int i) { return o[i].fam; });
     auto part = [&](auto in) {
@@ -486,7 +511,7 @@ inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, d
     t[4] = s + drawn(k, nw, part([](const ObsR&) { return true; }), apart, 1, b_stray);
     Hot H;
     for (auto& x : o) H.add(x);
-    t[5] = H.lr(b_hot);
+    t[5] = H.lr(b_hot, hot_both);
     return t;
 }
 }  // namespace hap

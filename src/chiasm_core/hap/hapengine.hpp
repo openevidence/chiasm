@@ -30,11 +30,6 @@ struct Job {
     int tid, b, e;
 };  // a chunk
 // The chunks of a file. Where all of them fit in memory at once, one for every thread, they are loaded once and used by every step
-inline void release_unused_pages() {
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
-}
 
 struct Source {
     // a file: the number that it gives to every contig, or -1, and its view of each
@@ -42,6 +37,7 @@ struct Source {
         std::string bam;
         std::vector<int> tid{};
         std::vector<Frame> frames{};
+        Files::Index index{};
     };
     std::string ref;
     std::vector<std::string> name;  // of every contig, and how long it is; 0: not in the reference
@@ -67,7 +63,7 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
         std::fill(charges.begin(), charges.end(), Charge{0});
         for (const auto& sf : S.files) {
             Files F0;
-            F0.open(sf.bam, S.ref);
+            F0.open(sf.bam, S.ref, sf.index);
             for (size_t i = 0; i < v.size(); ++i) {
                 const Job& j = v[i];
                 const int ft = sf.tid[j.tid];
@@ -85,12 +81,14 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
     Dispatch schedule(charges, nthr);
     std::exception_ptr err;
     std::atomic<bool> bad{false};
+#ifdef _OPENMP
 #pragma omp parallel
+#endif
     {
         std::vector<Reads> G(S.files.size());
         Engine E(md, gp, S.lab);
-        ChunkData C;
         std::vector<Layer> layer(E.lab.size());
+        E.dispatch=last?&schedule:nullptr;
         auto guard = [&](auto f) {
             if (bad) return;
             try {
@@ -98,28 +96,33 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
             } catch (...) {
                 bad = true;
                 schedule.abort();
+#ifdef _OPENMP
 #pragma omp critical(hap_error)
+#endif
                 if (!err) err = std::current_exception();
             }
         };
         guard([&] {
             for (size_t m = 0; m < G.size(); ++m) {
-                G[m].f.open(S.files[m].bam, S.ref);
+                G[m].f.open(S.files[m].bam, S.ref, S.files[m].index);
                 G[m].tid = &S.files[m].tid;
                 G[m].frames = &S.files[m].frames;
             }
             init(E);
         });
         while (!bad) {
-            auto ticket = schedule.take();
+            auto ticket = schedule.take(last?&E.fitters:nullptr);
             if (!ticket) break;
             const int i = (int)ticket.index;
             guard([&] {
+                ChunkData C;
                 const Job& j = v[i];
                 const std::array<int, 4> key{j.tid, j.b, std::max(0, j.b - pad), std::min(S.length[j.tid], j.e + pad)};
                 bool got = false;
                 if (S.keep) {
+#ifdef _OPENMP
 #pragma omp critical(hap_held)
+#endif
                     {
                         const auto x = S.held.find(key);
                         if (x != S.held.end()) {
@@ -136,18 +139,18 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
                     C.laid = md.laws;
                 }
                 work(i, C, E);
-                E.zstore.clear();
+                E.zstore.release();
                 if (S.keep && !last) {
+                    for(auto& r:C.rd){r.predictor=nullptr;r.z={};}
+#ifdef _OPENMP
 #pragma omp critical(hap_held)
+#endif
                     S.held[key] = std::move(C);
-                } else {
-                    C.store.clear();
-                    if (C.rd.capacity() > 4096) std::vector<Rd>().swap(C.rd);
                 }
             });
         }
-        C.store.release();
         E.zstore.release();
+        if(last)tract_workspace().reset();
     }
     if (last && !S.held.empty()) S.held.clear();
     release_unused_pages();
@@ -234,8 +237,8 @@ void each_shown(const ChunkData& C, F f) {
         uint16_t off[2][2] = {{0, 0}, {0, 0}}, skip[2] = {0, 0};
     };
     // rs: start of the run at every place; ps: end of the pair that starts there; runs, pairs: by their starts
-    static thread_local std::vector<int> rs, ps, begun[2], ended[2];
-    static thread_local std::vector<At> runs, pairs;
+    std::vector<int> rs, ps, begun[2], ended[2];
+    std::vector<At> runs, pairs;
     rs.assign(W + 1, 0);
     ps.assign(W + 1, 0);
     runs.assign(W + 1, At());
@@ -330,7 +333,9 @@ inline void fit_words(const Mers& K, Model& md) {
             }
             constexpr int NG = 24;
             double l[NG];
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
+#endif
             for (int g = 0; g < NG; ++g) {
                 const double c = 4 * std::exp2(0.75 * g);
                 double t = 0;
@@ -371,6 +376,7 @@ inline void fit_words(const Mers& K, Model& md) {
         if (far < 1e-4 * doubt.size() + 1e-3) break;
     }
     for (int d : {0, 1}) rates(d);
+    md.words.compile(md.go_base,md.ge);
 }
 // The qualities at gaps. Which of several equal bases was lost or gained is not known, so that every place counts by how likely it is the one; fifty
 // gaps that look like any other place stand ahead
@@ -412,10 +418,10 @@ inline double share_of(const std::vector<float>& x, double p) {
 // for every site where 2 to n - 2 of n reads show it, there are n / (2^n - 2 n - 2) sites where one read does
 inline void calib_chunk(const ChunkData& C, Cal& K, Mers& five) {
     const int W = C.we - C.wb, b0 = C.beg - C.wb, e0 = std::min(W, C.end - C.wb);
-    static thread_local std::vector<std::array<uint16_t, 4>> c;
-    static thread_local std::vector<uint16_t> n;
-    static thread_local std::vector<double> wt;
-    static thread_local std::vector<int16_t> fw, rv;
+    std::vector<std::array<uint16_t, 4>> c;
+    std::vector<uint16_t> n;
+    std::vector<double> wt;
+    std::vector<int16_t> fw, rv;
     if ((int)n.size() < W) {
         c.resize(W);
         n.resize(W);
@@ -694,26 +700,15 @@ struct Hetero {
 // or more of the reads do, evenly spread over the sampled sequence; each stands for all the repeats of its kind. Slips and changes of short repeats
 // are too rare to be seen otherwise
 // ll: by chunk and machine, the same places for all machines; the result: by machine
-inline std::vector<std::vector<TLoc>> pick_loci(std::vector<std::vector<std::vector<TLoc>>>& ll) {
-    std::vector<std::vector<TLoc>> r(ll.empty() ? 1 : ll[0].size());
+inline std::vector<std::vector<TLoc>> pick_loci(std::vector<RepeatRanks>& ll,const std::vector<const Model*>& lab) {
+    std::vector<std::vector<TLoc>> r(lab.size());
     const int CAP = 200;
     std::map<std::array<int, 3>, int> cnt, seen;
-    auto kind = [](const std::vector<std::vector<TLoc>>& v, size_t i) {
-        double n = 0, d = 0;
-        for (auto& w : v)
-            for (auto& x : w[i].o)
-                if (!x.cens || x.d > 0) {
-                    n += 1;
-                    d += x.d != 0;
-                }
-        const TLoc& L = v[0][i];
-        return std::array<int, 3>{slip_class(L.u, L.base), L.cp, d == 0 ? 0 : d < 0.1 * n ? 1 : d < 0.25 * n ? 2 : 3};
-    };
-    for (auto& v : ll)
-        for (size_t i = 0; i < v[0].size(); ++i) cnt[kind(v, i)]++;
-    for (auto& v : ll)
-        for (size_t i = 0; i < v[0].size(); ++i) {
-            auto y = kind(v, i);
+    auto kind=[](const RepeatRanks::Site& s){return std::array<int,3>{slip_class(s.u,s.base),s.cp,s.group};};
+    for(const auto& tile:ll)for(const auto& s:tile.sites)cnt[kind(s)]++;
+    for(size_t i=0;i<ll.size();++i){
+        for(const auto& s:ll[i].sites){
+            auto y=kind(s);
             const int n = cnt[y], k = seen[y]++;
             if (n > CAP) {
                 auto picks = [&](int64_t x) { return (2 * x * CAP + n - 1) / n / 2; };
@@ -727,13 +722,11 @@ inline std::vector<std::vector<TLoc>> pick_loci(std::vector<std::vector<std::vec
                     M += std::min(it->second, CAP);
                 }
             }
-            for (size_t m = 0; m < v.size(); ++m) {
-                TLoc& L = v[m][i];
-                L.many = N / M;
-                L.w = (double)n / std::min(n, CAP) / L.many;
-                r[m].push_back(std::move(L));
-            }
+            const double many=N/M;
+            ll[i].append(s,lab,r,(int)i,many,(double)n/std::min(n,CAP)/many);
         }
+        ll[i]={};
+    }
     return r;
 }
 // EM over repeat loci: slippage kernels, locus shift, genotype-class frequencies and step law. It ends at the law nearest to its start: a machine that is
@@ -775,7 +768,9 @@ inline void fit_slip(std::vector<TLoc>& loci, Model& md, GPrior& gp) {
         double top = -1e300, now = 0, curves = 0;
         int idle = 0;
         for (int it = 0; it < 60; ++it) {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
+#endif
             for (int b = 0; b < B; ++b) {
                 if (A[b]) A[b]->clear();
                 else A[b] = std::make_unique<EMAcc>();
@@ -822,7 +817,9 @@ inline void fit_slips(std::vector<std::vector<TLoc>>& loci, const std::vector<Mo
     int idle = 0;
     for (int it = 0; it < 60; ++it) {
         std::vector<double> ll(n, 0.0);
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
+#endif
         for (int b = 0; b < B; ++b) {
             for (auto& a : A) a[b]->clear();
             for (size_t i = b; i < n; i += B) {
@@ -925,7 +922,9 @@ template <class F>
 double over(const std::vector<Engine::SiteL>& S, const std::vector<Rates>& w, int kind, F f) {
     std::vector<double> t(S.size(), 0.0);
     double v = 0;
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64)
+#endif
     for (long i = 0; i < (long)S.size(); ++i)
         if (w[i][kind] > 1e-3) t[i] = w[i][kind] * f(S[i]);
     for (double x : t) v += x;
@@ -994,7 +993,9 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
             lp[k] = std::log(p[k]);
         }
         const double lr = std::log(3 * r0);
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static)
+#endif
         for (long i = 0; i < N; ++i) {
             double t = lr, l[K];
             for (int k = 0; k < K; ++k) {
@@ -1020,7 +1021,9 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
     };
     double top = NEG;
     for (int round = 0; round < 30; ++round) {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static)
+#endif
         for (long i = 0; i < N; ++i) {
             const auto& x = S[i];
             const double lm = x.mc < 0 ? 0 : std::log(md.mut[x.mc]);
@@ -1693,7 +1696,9 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
             std::vector<Cal> kk(more.size());
             std::vector<std::unique_ptr<Mers>> part;
             auto mine = [&](Engine& E) {
+#ifdef _OPENMP
 #pragma omp critical(hap_part)
+#endif
                 {
                     part.push_back(std::make_unique<Mers>());
                     E.mers = part.back().get();
@@ -1745,6 +1750,8 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     fit_context5(five, md);
     fit_words(five, md);
     fit_sure(K, md);
+    decltype(K.span)().swap(K.span);
+    for (auto* v : {&five.t, &five.m, &five.told, &five.off[0], &five.off[1]}) std::vector<int64_t>().swap(*v);
     // twenty chunks are plenty for two numbers
     {
         const size_t st = std::max<size_t>(1, cj.size() / 20);
@@ -1779,7 +1786,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     std::vector<char> crowded(cj.size(), 0);  // most calls of a stretch belong to foreign copies
     {
         tiles.assign(cj.size(), {});
-        std::vector<std::vector<std::vector<TLoc>>> ll(cj.size(), std::vector<std::vector<TLoc>>(1));
+        std::vector<RepeatRanks> ll(cj.size());
         std::vector<std::vector<Engine::SiteL>> sl(cj.size()), gl(cj.size());
         std::vector<std::vector<Call>> cl(cj.size());
         each_chunk(
@@ -1787,7 +1794,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
             [&](int i, ChunkData& C, Engine& E) {
                 E.calls.clear();
                 tiles[i].d = Engine::core_depth(C);
-                E.collect(C, ll[i][0], sl[i], gl[i], tk[i], tu[i]);
+                E.collect(C, ll[i], sl[i], gl[i], tk[i], tu[i]);
                 for (size_t j = 0; j < E.ph.P.size(); ++j)
                     if (const int p = E.ph.P[j]; E.ph.bk[j] >= 0 && p >= C.beg && p < C.end) {
                         const auto cover = C.covering(p, p + 1);
@@ -1817,15 +1824,13 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
             }
             for (auto& c : cl[i]) cc.push_back(std::move(c));
         }
-        for (size_t i = 0; i < ll.size(); ++i)
-            for (auto& L : ll[i][0]) L.chunk = (int)i;
         {
             std::map<std::pair<int, int>, double> cs;
             for (auto& v : ll)
-                for (auto& L : v[0]) cs[{pair_class(L.u, L.base), L.cp}] += 1;
+                for (auto& L : v.sites) cs[{pair_class(L.u, L.base), L.cp}] += 1;
             gp.census(cs);
         }
-        loci = std::move(pick_loci(ll)[0]);
+        loci = std::move(pick_loci(ll,{&md})[0]);
     }
     double covn = K.cov4;
     std::array<double, 32> n3 = K.n3;
@@ -2166,7 +2171,7 @@ inline void copies(Source& S, const std::vector<Job>& all, const std::vector<Job
 }
 // What belongs to the sample, from what the file of each machine tells of it: the geometric means of rates, and the sum of the depths. The rest is
 // taken from the deepest file, and how far a phase holds from the one with the longest reads
-inline void pool(const std::vector<std::unique_ptr<Learned>>& v, Learned& know) {
+inline void pool(const std::vector<Learned*>& v, Learned& know) {
     auto dkey = [](const Model& x) { return std::tuple(x.depth, x.span, x.pi_snp, x.pi_indel, x.e_mean); };
     auto fkey = [](const Model& x) { return std::tuple(x.span, x.depth, x.pi_snp, x.pi_indel, x.e_mean); };
     size_t deep = 0, far = 0;
@@ -2281,16 +2286,18 @@ inline void fit_astray(const std::vector<Engine::Eye>& S, const std::vector<Mode
         if (far < 1e-3) break;
     }
 }
-// What the machines learn together: how often each of them is lost, how the reads of each err in repeats, and what tells differences of foreign copies
-inline void agree(Source& S, std::vector<std::unique_ptr<Learned>>& v, Learned& know) {
+// What the machines learn together: how often each of them is lost, how the reads of each err in repeats, and what tells differences of foreign copies.
+// lengths: only the second of these
+inline void agree(Source& S, const std::vector<Learned*>& v, Learned& know, bool lengths = false) {
     std::vector<Model*> lab;
     for (auto& x : v) lab.push_back(&x->md);
     std::vector<Job> some;
     for (auto& x : v) some.insert(some.end(), x->drawn.begin(), x->drawn.end());
     std::sort(some.begin(), some.end(), [&](const Job& a, const Job& b) { return a.tid != b.tid ? S.rank[a.tid] < S.rank[b.tid] : a.b < b.b; });
     some.erase(std::unique(some.begin(), some.end(), [](const Job& a, const Job& b) { return a.tid == b.tid && a.b == b.b; }), some.end());
-    for (auto* x : lab) x->astray.fill(0.01);
-    std::vector<std::vector<std::vector<TLoc>>> ll(some.size(), std::vector<std::vector<TLoc>>(v.size()));
+    std::vector<std::array<double, 7>> was;
+    for (auto* x : lab) was.push_back(x->astray), x->astray.fill(0.01);
+    std::vector<RepeatRanks> ll(some.size());
     std::vector<std::vector<Call>> cl(some.size());
     std::vector<std::vector<Engine::Eye>> el(some.size());
     each_chunk(
@@ -2334,12 +2341,10 @@ inline void agree(Source& S, std::vector<std::unique_ptr<Learned>>& v, Learned& 
             e.w *= w[i];
             eyes.push_back(std::move(e));
         }
-        for (auto& x : ll[i])
-            for (auto& L : x) L.chunk = (int)i;
     }
     fit_astray(eyes, lab, know.md.r_hom);
     {
-        auto loci = pick_loci(ll);
+        auto loci = pick_loci(ll,S.lab);
         decltype(ll)().swap(ll);
         for (auto& x : loci)
             for (auto& L : x) L.w *= w[L.chunk];
@@ -2347,6 +2352,10 @@ inline void agree(Source& S, std::vector<std::unique_ptr<Learned>>& v, Learned& 
     }
     for (auto* x : lab) know.md.laws = std::max(know.md.laws, ++x->laws);
     for (auto* x : lab) x->laws = know.md.laws;
+    if (lengths) {
+        for (size_t m = 0; m < lab.size(); ++m) lab[m]->astray = was[m];
+        return;
+    }
     // depths are told relative to that of a typical variant, all machines together
     double all = 0, sg = 0, odd = 0;
     for (auto& x : f.parts) {
@@ -2418,10 +2427,11 @@ inline std::vector<std::array<int, 3>> copies_in(const Learned& know, int t, int
     return v;
 }
 // the calls of a chunk that its engine has loaded, t: its contig
-inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
+// copies: how many of them there are of every stretch, as another person knows it
+inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t, const Learned* copies = nullptr) {
     const Model& md = know.md;
     const CopyNumber& CN = know.CN;
-    auto spans = copies_in(know, t, C.beg, C.end);
+    auto spans = copies_in(copies ? *copies : know, t, C.beg, C.end);
     if (E.meet) {  // relatives go through the same stretches
         std::set<int> cuts;
         for (auto& x : spans) cuts.insert(x[0]);
@@ -2440,8 +2450,9 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
         const int b0 = C.beg, e0 = C.end;
         C.beg = sb;
         C.end = se;
-        Foreign law = know.local.at(t);
-        if (md.ploidy.count(t) && cn == 2) {
+        const auto lit = know.local.find(t);
+        Foreign law = lit != know.local.end() ? lit->second : know.origin;
+        if ((copies ? copies->md.ploidy.count(t) : md.ploidy.count(t)) && cn == 2) {
             law.D0 *= 2;
             for (auto& x : law.parts) x.D0 *= 2;
         }
@@ -2458,15 +2469,21 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
             v.swap(E.calls);
             std::stable_sort(v.begin(), v.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
             if (E.meet) {
-                std::pair<std::pair<Call*, size_t>, std::pair<const Foreign*, int>> mine{{v.data(), v.size()}, {&law, (int)md.span}};
-                E.meet->share(E.self, "origins", mine, [](const auto& w) {
+                struct Mine {
+                    std::pair<Call*, size_t> calls;
+                    const Foreign* law;
+                    int span;
+                    std::vector<Call>* places;
+                } mine{{v.data(), v.size()}, &law, (int)md.span, &E.common};
+                E.meet->share(E.self, "origins", mine, [&](const auto& w) {
                     std::vector<std::pair<Call*, size_t>> all;
                     std::vector<const Foreign*> F;
                     for (auto* x : w) {
-                        all.push_back(x->first);
-                        F.push_back(x->second.first);
+                        all.push_back(x->calls);
+                        F.push_back(x->law);
                     }
-                    score_origin(all, F, w[0]->second.second);
+                    if (const int t = E.meet->tumour(); t >= 0) score_origin(all, F, w[t]->span, w[t]->places, t, E.meet->alike.growth);
+                    else score_origin(all, F, w[0]->span);
                 });
             } else E.judge(v);
             for (auto& c : v)
@@ -2475,7 +2492,9 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
             return v;
         };
         v = calls_of();
-        for (auto& x : shared_of(C, E, know.cdep.at(t), CN.sdep, cn)) {
+        const auto cit = know.cdep.find(t);
+        const double cdep_t = cit != know.cdep.end() ? cit->second : md.depth;
+        for (auto& x : shared_of(C, E, cdep_t, CN.sdep, cn)) {
             const int sb0 = C.beg, se0 = C.end;
             C.beg = std::max(sb0, x.a);
             C.end = std::min(se0, x.b);
@@ -2486,6 +2505,7 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
                     r.w = 1 - 1e-6f;
                     r.mapq = 60;
                 }
+            const size_t before = all.places.size();
             auto w = calls_of();
             auto sure = [](double q) { return 1 - std::pow(10.0, -0.1 * q); };
             auto phred1 = [](double p) { return std::min(990.0, -10 * std::log10(std::max(1 - p, 1e-99))); };
@@ -2501,6 +2521,24 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
                 c.gq = phred1(x.one * sure(c.gq) + (1 - x.one) * g);
                 if (!c.pl.empty()) c.pl[0] = std::min(c.pl[0], (int)std::lround(c.qual));
             }
+            // what is new in a tumour is told by the second look alone, too, as far as the reads belong here
+            for (size_t i = before; i < all.places.size(); ++i)
+                if (all.places[i].pos < C.beg || all.places[i].pos >= C.end) all.places[i].grown.clear();
+            for (size_t i = before; i < all.places.size() && x.one > 0; ++i)
+                for (size_t k = 0; k < all.places[i].grown.size(); ++k) {
+                    const Call& c = all.places[i];
+                    double q = 0;
+                    for (size_t j = 0; j < before; ++j)
+                        if (const Call& o = all.places[j]; o.pos == c.pos && o.ref == c.ref && !o.grown.empty())
+                            if (const size_t a = std::find(o.alt.begin(), o.alt.end(), c.alt[k]) - o.alt.begin(); a < o.alt.size()) q = o.grown[a].sure();
+                    Renewed& r = all.places[i].grown[k];
+                    r.none = phred1(x.one * r.sure() + (1 - x.one) * q);
+                }
+            for (size_t i = 0; i < before; ++i)
+                if (all.places[i].pos >= C.beg && all.places[i].pos < C.end) {
+                    all.places[i].g0 = all.places[i].g1 = 0;
+                    all.places[i].grown.clear();
+                }
             v.erase(std::remove_if(v.begin(), v.end(), [&](const Call& c) { return c.pos >= C.beg && c.pos < C.end; }), v.end());
             for (auto& c : w)
                 if (c.pos >= C.beg && c.pos < C.end) v.push_back(std::move(c));
@@ -2514,6 +2552,13 @@ inline Called call_chunk(ChunkData& C, Engine& E, const Learned& know, int t) {
         }
         C.beg = b0;
         C.end = e0;
+        if (E.meet && E.meet->tumour() == E.self && !E.meet->alike.growth.learning)
+            for (auto& c : all.places)
+                for (size_t k = 0; k < c.grown.size(); ++k) {
+                    Renewed& r = c.grown[k];
+                    const double foreign = sigm(E.meet->alike.growth.old(r, c.ref.size() == 1 && c.alt[k].size() == 1)[2]);
+                    r.none = std::clamp(-10 / LN10 * std::log(std::max(1e-99, std::exp(-0.1 * LN10 * r.none) + r.sure() * foreign)), 0.0, 990.0);
+                }
         return all;
     };
     Called all;
@@ -2537,17 +2582,24 @@ inline std::vector<std::vector<Call>> call(Source& S, const std::vector<Job>& jo
 }
 // The same for relatives, by chunk and person; S, know: the files of each and what was learned from them. Every person has an engine and a thread of its
 // own. alike: what of their errors belongs to the places (see Meeting::Alike); seen: by chunk, what can be learned of that
+inline std::vector<std::vector<Call>> join(std::vector<Called>& all);
+
 inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::vector<Job>& jobs, const std::vector<std::unique_ptr<Learned>>& know,
-                                             const Parents& family, int threads, const Meeting::Alike& alike, std::vector<Meeting::Alike>* seen = nullptr) {
+                                             const Parents& family, int threads, const Meeting::Alike& alike, std::vector<Meeting::Alike>* seen = nullptr,
+                                             std::vector<std::vector<std::vector<Call>>>* joined_out = nullptr) {
     const int np = (int)S.size();
     if (seen) seen->assign(jobs.size(), {});
-    std::vector<std::vector<Called>> res(jobs.size(), std::vector<Called>(np));
+    std::vector<std::vector<Called>> res(joined_out ? 0 : jobs.size(), std::vector<Called>(np));
+    if (joined_out) joined_out->assign(jobs.size(), {});
     std::exception_ptr err;
     std::atomic<bool> bad{false};
     int pad = 0;
     for (auto& k : know) pad = std::max(pad, k->pad);
     Seats seats(std::max(1, threads));
-#pragma omp parallel num_threads(std::clamp((int)jobs.size(), 1, std::max(1, threads)))
+#ifdef _OPENMP
+    const int outer_nt = std::clamp((int)jobs.size(), 1, std::max(1, (threads + np - 1) / np));
+#pragma omp parallel num_threads(outer_nt)
+#endif
     {
         struct Person {
             std::vector<Reads> G;
@@ -2571,7 +2623,9 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
                     } catch (const Meeting::Broken&) {  // the relative tells why
                         bad = true;
                     } catch (...) {
+#ifdef _OPENMP
 #pragma omp critical(hap_error)
+#endif
                         if (!err) err = std::current_exception();
                         bad = true;
                         if (M) M->fail();
@@ -2584,7 +2638,7 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
                 Person& x = P[p];
                 x.G = std::vector<Reads>(S[p].files.size());
                 for (size_t m = 0; m < x.G.size(); ++m) {
-                    x.G[m].f.open(S[p].files[m].bam, S[p].ref);
+                    x.G[m].f.open(S[p].files[m].bam, S[p].ref, S[p].files[m].index);
                     x.G[m].tid = &S[p].files[m].tid;
                     x.G[m].frames = &S[p].files[m].frames;
                 }
@@ -2593,7 +2647,11 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
                 x.layer.resize(x.E->lab.size());
             },
             nullptr);
+        for (int p = 0; p < np && !bad; ++p)
+            if (const auto [a, b] = family[p]; a >= 0 && a == b) P[p].E->measure_by(P[a].E->lab);
+#ifdef _OPENMP
 #pragma omp for schedule(dynamic)
+#endif
         for (int i = 0; i < (int)jobs.size(); ++i) {
             if (bad) continue;
             const Job& j = jobs[i];
@@ -2614,8 +2672,12 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
                 }
             Meeting M(kin, seats);
             M.alike.repeats = alike.repeats;
+            M.alike.hot_both = alike.hot_both;
             M.alike.fresh = alike.fresh;
             for (int z : {0, 1}) M.alike.artefacts[z] = alike.artefacts[z];
+            M.alike.common = alike.common;
+            M.alike.growth = alike.growth.laws();
+            std::vector<Called> local_called(joined_out ? np : 0);
             each(
                 [&](int p) {
                     if (number[p] < 0) return;
@@ -2632,15 +2694,34 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
                         });
                     });
                     if (!any) return;
-                    for (size_t m = 0; m < x.layer.size(); ++m) x.layer[m].all(x.C, *x.E->lab[m], (int)m);
+                    for (size_t m = 0; m < x.layer.size(); ++m) {
+                        x.layer[m].all(x.C, *x.E->lab[m], (int)m);
+                        x.layer[m].clear_scratch();
+                    }
                     x.E->meet = &M;
                     x.E->self = number[p];
-                    res[i][p] = call_chunk(x.C, *x.E, *know[p], j.tid);
+                    // a tumour has lost and gained copies, but its healthy cells tell how many there were
+                    Called& dst = joined_out ? local_called[p] : res[i][p];
+                    dst = call_chunk(x.C, *x.E, *know[p], j.tid, number[p] == M.tumour() ? know[family[p][0]].get() : nullptr);
+                    x.E->zstore.release();
+                    x.C.store.release();
+                    x.C.rd.clear();
+                    std::vector<uint8_t>().swap(x.C.rb);
+                    std::vector<std::array<int, 2>>().swap(x.C.cov);
+                    std::vector<Tract>().swap(x.C.tr);
+                    x.E->calls.clear(); x.E->calls.shrink_to_fit();
+                    x.E->common.clear(); x.E->common.shrink_to_fit();
                 },
                 &M);
+            if (joined_out) (*joined_out)[i] = join(local_called);
             if (seen) (*seen)[i] = std::move(M.alike);
         }
+        for (auto& x : P) {
+            x.C.store.release();
+            if (x.E) x.E->zstore.release();
+        }
     }
+    release_unused_pages();
     if (err) std::rethrow_exception(err);
     return res;
 }
@@ -2648,24 +2729,52 @@ inline std::vector<std::vector<Called>> call(std::vector<Source>& S, const std::
 // them in each round if they are many. It begins with two more places of every kind, of which one does. A chunk with copies that the reference lacks can
 // hold more artefacts than all others together: it counts as two typical ones at most. How often a copy has changed on its way to a child follows from the
 // share of the chunks where a child has a new base
-inline Meeting::Alike learn_alike(std::vector<Source>& S, const std::vector<std::unique_ptr<Learned>>& know, const Parents& family, int threads) {
+inline Meeting::Alike learn_alike(std::vector<Source>& S, const std::vector<std::unique_ptr<Learned>>& know, const Parents& family, int threads, double deeper = 1.0) {
     Meeting::Alike a;
     a.repeats = a.artefacts[0] = a.artefacts[1] = 0.5;
+    for (auto& x : a.common)
+        for (auto& y : x) y.fill(0.5);
     a.fresh = 1e-6;
     double hit = 0, looked = 1;  // chunks, by child
+    std::vector<std::pair<Renewed, bool>> news;  // of a tumour: what looks new, and is it a substitution?
+    const bool tumour = family[0][0] > 0 && family[0][0] == family[0][1];
+    if (tumour) a.hot_both = 0.05;
+    a.growth.deeper = deeper;
+    a.growth.learning = tumour;
     const auto& all = know[0]->drawn;
     const size_t step = std::clamp<size_t>(all.size() / 20, 1, 3);
     for (size_t round = 0; round < 3; ++round) {
         std::vector<Job> some;
         for (size_t i = round % step; i < all.size(); i += step) some.push_back(all[i]);
         std::vector<Meeting::Alike> seen;
-        const auto called = call(S, some, know, family, threads, a, &seen);
+        auto called = call(S, some, know, family, threads, a, &seen);
         if (step == 1) {
             a.odds.clear();
+            a.hot_odds.clear();
             hit = 0, looked = 1;
+            a.growth = a.growth.laws();
+            news.clear();
         }
         // what a repeat tells does not depend on the shares
-        for (auto& x : seen) a.odds.insert(a.odds.end(), x.odds.begin(), x.odds.end());
+        for (auto& x : seen) {
+            a.odds.insert(a.odds.end(), x.odds.begin(), x.odds.end());
+            a.hot_odds.insert(a.hot_odds.end(), x.hot_odds.begin(), x.hot_odds.end());
+        }
+        if (tumour) {
+            for (int it = 0; it < 200; ++it) {
+                double num = 0.2, den = 20.0;
+                for (auto& [w, d] : a.hot_odds) {
+                    den += w;
+                    if (d > NEG / 2) num += w * sigm(d + std::log(std::max(1e-6, a.hot_both) / std::max(1e-6, 1 - a.hot_both)));
+                }
+                const double q = std::clamp(num / den, 0.0, 0.5);
+                if (std::fabs(q - a.hot_both) < 1e-6) {
+                    a.hot_both = q;
+                    break;
+                }
+                a.hot_both = q;
+            }
+        }
         for (int it = 0; it < 1000; ++it) {
             double k = 1;
             for (double x : a.odds) k += sigm(x + std::log(a.repeats / (1 - a.repeats)));
@@ -2673,19 +2782,29 @@ inline Meeting::Alike learn_alike(std::vector<Source>& S, const std::vector<std:
             a.repeats = q;
             if (far < 1e-6) break;
         }
-        for (int z : {0, 1}) {
+        auto part = [&](auto place, auto person, double before = 0.5) {
             std::vector<double> n;
-            for (auto& x : seen) n.push_back(x.place[z] + x.person[z] / family.size());
+            for (auto& x : seen) n.push_back(place(x) + person(x) / family.size());
             auto v = n;
             std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
             const double typical = v.empty() ? 1 : std::max(1.0, v[v.size() / 2]);
-            double k = 1, m = 2;
+            double k = 2 * before, m = 2;
             for (size_t i = 0; i < seen.size(); ++i) {
                 const double w = 2 * typical / (typical + n[i]);
-                k += w * seen[i].place[z];
+                k += w * place(seen[i]);
                 m += w * n[i];
             }
-            a.artefacts[z] = k / m;
+            return k / m;
+        };
+        for (int z : {0, 1}) {
+            a.artefacts[z] = part([&](const auto& x) { return x.place[z]; }, [&](const auto& x) { return x.person[z]; });
+            // by kind they start from the share of all kinds, and by strength from that of all strengths
+            for (int k = 0; k < NART && tumour; ++k) {
+                auto sum = [](const auto& x) { return std::accumulate(x.begin(), x.end(), 0.0); };
+                const double all = part([&](const auto& x) { return sum(x.places[z][k]); }, [&](const auto& x) { return sum(x.persons[z][k]); }, a.artefacts[z]);
+                for (int q = 0; q < NSTR; ++q)
+                    a.common[z][k][q] = part([&](const auto& x) { return x.places[z][k][q]; }, [&](const auto& x) { return x.persons[z][k][q]; }, all);
+            }
         }
         for (auto& chunk : called)
             for (size_t p = 0; p < family.size(); ++p) {
@@ -2698,7 +2817,54 @@ inline Meeting::Alike learn_alike(std::vector<Source>& S, const std::vector<std:
                 ++looked;
             }
         a.fresh = std::max(PER_GENERATION, -std::log1p(-hit / looked) / (2 * CH));
+        if (!tumour) continue;
+        // With a tumour: the laws of the shares, with one more place where every share is as likely, and how often its cells have changed, with half a
+        // change more in half a million bases
+        Growth& g = a.growth;
+        for (auto& x : seen) {
+            for (int k = 0; k < Growth::NB; ++k) g.splits[k] += x.growth.splits[k];
+            for (int k : {0, 1}) g.looked[k] += x.growth.looked[k];
+        }
+        // What has been found can be differences of foreign copies, or stand in the healthy cells as well: how many do, the EM algorithm tells, which starts with
+        // one of either kind. Only the rest counts
+        for (auto& chunk : called)
+            for (auto& x : chunk)
+                for (auto& c : x.places)
+                    for (size_t k = 0; k < c.grown.size(); ++k)
+                        if (c.grown[k].none > 0) news.push_back({std::move(c.grown[k]), c.ref.size() == 1 && c.alt[k].size() == 1});
+        for (int it = 0; it < 200; ++it) {
+            double z[2] = {1, 1}, y[2] = {1, 1}, n[2] = {3, 3}, far = 0;
+            for (auto& [r, snp] : news) {
+                const double w = r.sure();
+                const auto o = g.old(r, snp);
+                z[!snp] += w * std::exp(o[0] - lse(0, o[2]));
+                y[!snp] += w * std::exp(o[1] - lse(0, o[2]));
+                n[!snp] += w;
+            }
+            for (int k : {0, 1}) {
+                far = std::max({far, std::fabs(std::log(z[k] / n[k] / g.foreign[k])), std::fabs(std::log(y[k] / n[k] / g.stands[k]))});
+                g.foreign[k] = z[k] / n[k];
+                g.stands[k] = y[k] / n[k];
+            }
+            if (far < 1e-6) break;
+        }
+        g.found[0] = g.found[1] = 0;
+        g.parts.fill(0);
+        for (auto& [r, snp] : news) {
+            const double w = r.sure() * sigm(-g.old(r, snp)[2]);
+            g.found[!snp] += w;
+            for (int k = 0; k < Growth::NU; ++k) g.parts[k] += w * r.part[k];
+        }
+        auto law = [](auto& p, const auto& n) {
+            const double all = std::accumulate(n.begin(), n.end(), 1.0);
+            for (size_t k = 0; k < p.size(); ++k) p[k] = (n[k] + 1.0 / p.size()) / all;
+        };
+        law(g.split, g.splits);
+        law(g.part, g.parts);
+        a.fresh = (g.found[0] + 0.5) / (g.looked[0] + 5e5);
+        g.length = (g.found[1] + 0.5) / (a.fresh * g.looked[1] + 0.5);
     }
+    a.growth.learning = false;
     if (a.odds.empty()) a.repeats = 0;
     return a;
 }
@@ -2732,8 +2898,12 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
         }
     for (size_t k = 0; k < n; ++k) {
         std::set<int> used{0};
-        for (size_t p = 0; p < np; ++p)
-            if (own[k][p]) used.insert({all[p].places[k].g0, all[p].places[k].g1});
+        for (size_t p = 0; p < np; ++p) {
+            const Call& c = all[p].places[k];
+            if (own[k][p]) used.insert({c.g0, c.g1});
+            for (size_t a = 0; a < c.grown.size(); ++a)
+                if (c.grown[a].none > 3.0103) used.insert((int)a + 1);
+        }
         if (used.size() < 2) continue;
         const std::vector<int> kept(used.begin(), used.end());
         auto number = [&](int a) { return (int)(std::lower_bound(kept.begin(), kept.end(), a) - kept.begin()); };
@@ -2742,8 +2912,10 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
             Call c = std::move(all[p].places[k]);
             std::vector<std::string> alt;
             std::vector<int> ad, pl;
+            std::vector<Renewed> grown;
             for (size_t b = 0; b < kept.size(); ++b) {
                 if (b) alt.push_back(c.alt[kept[b] - 1]);
+                if (b && !c.grown.empty()) grown.push_back(c.grown[kept[b] - 1]);
                 ad.push_back(c.ad[kept[b]]);
                 for (size_t a = c.ploidy == 1 ? b : 0; a <= b && !c.pl.empty(); ++a)
                     pl.push_back(c.pl[c.ploidy == 1 ? kept[b] : kept[b] * (kept[b] + 1) / 2 + kept[a]]);
@@ -2751,6 +2923,7 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
             c.alt.swap(alt);
             c.ad.swap(ad);
             c.pl.swap(pl);
+            c.grown.swap(grown);
             if (const Call* o = own[k][p]) {
                 c.g0 = number(c.g0);
                 c.g1 = number(c.g1);
@@ -2761,7 +2934,7 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
             } else if (c.g0 > 0 || c.g1 > 0) {  // it was called, but has not stood
                 c.g0 = c.g1 = 0;
                 c.gq = 0;
-            c.descent = {};
+                c.descent = {};
             }
             r.push_back(std::move(c));
         }
@@ -2786,7 +2959,19 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
         out.push_back(std::move(r));
     }
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a[0].pos < b[0].pos; });
-    return out;
+    std::vector<std::vector<Call>> uniq;
+    uniq.reserve(out.size());
+    for (auto& r : out) {
+        bool dup = false;
+        for (size_t k = uniq.size(); k > 0 && uniq[k - 1][0].pos == r[0].pos; --k)
+            if (uniq[k - 1][0].ref == r[0].ref && uniq[k - 1][0].alt == r[0].alt) {
+                uniq[k - 1] = std::move(r);
+                dup = true;
+                break;
+            }
+        if (!dup) uniq.push_back(std::move(r));
+    }
+    return uniq;
 }
 // calls every variant of the requested region; contigs: names and lengths of all contigs that the reads' file and the reference share; out_ploidy:
 // copies of each contig, where the data tell. If there are relatives, `joint` receives every place with a call for each of them, in the order O.bam and
@@ -2794,7 +2979,8 @@ inline std::vector<std::vector<Call>> join(std::vector<Called>& all) {
 inline void collect_germline(const Options& O, std::vector<Call>& out, std::vector<std::pair<std::string, int64_t>>& contigs,
                              PloidyMap* out_ploidy = nullptr,
                              const std::function<void(int)>& consume = {},
-                             bool ploidy_only = false, bool physical = false, std::vector<std::vector<Call>>* joint = nullptr) {
+                             bool ploidy_only = false, bool physical = false, std::vector<std::vector<Call>>* joint = nullptr,
+                             const std::function<void()>& ploidy_ready = {}) {
 #ifdef _OPENMP
     omp_set_num_threads(std::max(1, O.threads));
 #endif
@@ -2826,6 +3012,7 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
     std::vector<std::unique_ptr<Files>> open;
     std::vector<std::shared_ptr<const Frame::Source>> sources;
     Parents family{{O.mother, O.father}};
+    const bool tumour = O.mother > 0 && O.mother == O.father;
     for (auto& f : O.more) {
         files.push_back({f});
         whose.push_back(0);
@@ -2838,9 +3025,10 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         family.push_back({r.mother, r.father});
     }
     for (auto& f : files) {
-        sources.push_back(std::make_shared<const Frame::Source>(Frame::Source{f.bam, O.ref}));
         open.push_back(std::make_unique<Files>());
-        open.back()->open(f.bam, O.ref);
+        open.back()->open(f.bam, O.ref, f.bam==O.bam ? F.reusable() : Files::Index{});
+        f.index=open.back()->reusable();
+        sources.push_back(std::make_shared<const Frame::Source>(Frame::Source{f.bam, O.ref, f.index}));
         for (int t = 0; t < F.hdr->n_targets; ++t) {
             const int x = sam_hdr_name2tid(open.back()->hdr, F.hdr->target_name[t]);
             f.tid.push_back(x >= 0 && open.back()->length(x) == F.length(t) ? x : -1);
@@ -2979,9 +3167,10 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
             continue;
         }
         person.push_back(std::make_unique<Learned>());
-        for (auto& x : each) S[p].lab.push_back(&x->md);
-        pool(each, *person[p]);
-        agree(S[p], each, *person[p]);
+        std::vector<Learned*> laws;
+        for (auto& x : each) laws.push_back(x.get()), S[p].lab.push_back(&x->md);
+        pool(laws, *person[p]);
+        agree(S[p], laws, *person[p]);
         if (O.verbose)
             for (size_t m = 0; m < mine.size(); ++m) {
                 const Model& md = each[m]->md;
@@ -2991,6 +3180,26 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
                 fprintf(stderr, "\n");
             }
         for (auto& x : each) machine.push_back(std::move(x));
+    }
+    // Where most reads of a long repeat show another length than it has, one file alone cannot tell which it is. A tumour and the healthy cells of the same person
+    // have the same lengths but for a few, and what the reads of either show of them is learned from both together
+    if (tumour) {
+        std::vector<Learned*> laws;
+        Source both{O.ref, names, lengths, {}, rank, false};
+        for (size_t p = 0, m = 0; p < family.size(); ++p)
+            for (auto& f : S[p].files) {
+                both.files.push_back(f);
+                laws.push_back(S[p].files.size() > 1 ? machine[m++].get() : person[p].get());
+                both.lab.push_back(&laws.back()->md);
+            }
+        const auto pair = std::make_unique<Learned>();
+        pool(laws, *pair);
+        agree(both, laws, *pair, true);
+        for (auto& x : person) {
+            x->gp.m = pair->gp.m;
+            x->gp.step = pair->gp.step;
+            x->md.laws = pair->md.laws;
+        }
     }
     const Learned& know = *person[0];
     for (size_t p = 0; p < family.size() && out_ploidy; ++p) {
@@ -3011,13 +3220,57 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
                 "%s genome\n",
                 know.stretches, seconds() - T0, know.md.depth, know.md.span, know.md.pi_snp, know.md.pi_indel, know.CN.haploid ? "single-copy" : "diploid");
     if (ploidy_only) return;
+    // The structural model needs this map, not the small-variant calls.
+    // Finish its independent work before materializing the call batches.
+    if (ploidy_ready) ploidy_ready();
     Meeting::Alike alike;
+    if (tumour) {
+        std::vector<Model*> of[2];  // the laws of the healthy cells' files and of the tumour's
+        for (size_t p = 0, m = 0; p < family.size(); ++p)
+            for (size_t k = 0; k < S[p].files.size(); ++k) {
+                const int t = family[p][0] >= 0;
+                of[t].push_back(&(S[p].files.size() > 1 ? machine[m++].get() : person[p].get())->md);
+            }
+        // Keep exact uni23 deeper = 1.0 (asymmetric T/N depth enters via observed n/m in Growth::alike; scaling by d[1]/d[0] over-penalizes 35x-normal HiFi/ONT indels)
+        // How often errors befall a place, and in what share of the reads, is told by the healthy cells: changes that few cells of a tumour have pass for errors
+        for (size_t p = 0; p < family.size(); ++p)
+            if (family[p][0] >= 0 && S[p].files.size() > 1) of[1].push_back(&person[p]->md);
+        auto told = [&](auto at) {
+            double s = 0;
+            int n0 = 0;
+            for (auto* x : of[0])
+                if (const double v = at(*x); v > 0) { s += std::log(v); ++n0; }
+            if (n0 > 0)
+                for (auto* x : of[1]) at(*x) = std::exp(s / n0);
+        };
+        for (int k = 0; k < NART; ++k) {
+            told([k](Model& x) -> double& { return x.pi_art[k]; });
+            told([k](Model& x) -> double& { return x.pi_gap[k]; });
+        }
+        told([](Model& x) -> double& { return x.b_stray; });
+    }
     if (family.size() > 1) {
-        alike = learn_alike(S, person, family, O.threads);
+        alike = learn_alike(S, person, family, O.threads, 1.0);
         if (O.verbose) {
             if (alike.repeats > 0) fprintf(stderr, "chiasm: %.3f of the repeats err alike in the reads of all persons\n", alike.repeats);
             fprintf(stderr, "chiasm: %.3f of the artefacts of single sites and %.3f of others are those of the place; %.1e new changes per base\n",
                     alike.artefacts[0], alike.artefacts[1], alike.fresh);
+            if (tumour) {
+                const Growth& g = alike.growth;
+                fprintf(stderr, "chiasm: changes of length are %.2g times as frequent in the tumour as expected; found %.1f and %.1f; %.3f and %.3f of what looks new are "
+                                "differences of foreign copies, and %.3f and %.3f stand in the healthy cells\nchiasm: share of a copy:",
+                        g.length, g.found[0], g.found[1], g.foreign[0], g.foreign[1], g.stands[0], g.stands[1]);
+                for (int k = 0; k < Growth::NB; ++k) fprintf(stderr, " %.2g:%.3f", Growth::B[k], g.split[k]);
+                fprintf(stderr, "\nchiasm: artefacts of the place, by kind and strength:");
+                for (auto& x : alike.common)
+                    for (auto& y : x) {
+                        fprintf(stderr, " |");
+                        for (double z : y) fprintf(stderr, " %.2g", 1 - z);
+                    }
+                fprintf(stderr, "\nchiasm: changed part:");
+                for (int k = 0; k < Growth::NU; ++k) fprintf(stderr, " %.2g:%.3f", Growth::U[k], g.part[k]);
+                fprintf(stderr, "\n");
+            }
         }
     }
     if (rt >= 0) {
@@ -3040,13 +3293,17 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         std::vector<std::vector<Call>> res;
         if (family.size() == 1) res = call(S[0], batch, know);
         else {
-            auto all = call(S, batch, person, family, O.threads, alike);
-            for (auto& x : all)
-                for (auto& r : join(x)) {
+            // Barrier-free per-chunk join inside call() drops unjoined Called.places immediately per chunk while keeping full OpenMP dynamic scheduling!
+            std::vector<std::vector<std::vector<Call>>> joined;
+            call(S, batch, person, family, O.threads, alike, nullptr, &joined);
+            for (auto& chunk_rows : joined) {
+                for (auto& r : chunk_rows) {
                     if (!physical)
                         for (auto& c : r) output.restore(c, frames.at(c.tid), F.fai, F.hdr->target_name[c.tid]);
                     if (joint && (physical || rt < 0 || (r[0].pos >= rb && r[0].pos < re))) joint->push_back(std::move(r));
                 }
+                chunk_rows.clear();
+            }
         }
         size_t n = 0;
         for (const auto& v : res) n += v.size();
@@ -3068,9 +3325,13 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
             consume(batch.back().tid);
             out.clear();
         }
-        if (!physical)
-            for (size_t m = 0; m < sources.size(); ++m)
-                if (const int t = files[m].tid[batch.back().tid]; t >= 0 && sources[m]->endpoints) sources[m]->endpoints->evict(t);
+        if (!physical) {
+            std::set<int> done_tids;
+            for (const auto& jb : batch) done_tids.insert(jb.tid);
+            for (int dt : done_tids)
+                for (size_t m = 0; m < sources.size(); ++m)
+                    if (const int t = files[m].tid[dt]; t >= 0 && sources[m]->endpoints) sources[m]->endpoints->evict(t);
+        }
     }
     if (O.verbose) fprintf(stderr, "chiasm: %zu regions called in %.0f s\n", jobs.size(), seconds() - T0);
 }

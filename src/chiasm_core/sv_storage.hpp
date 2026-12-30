@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstddef>
 #include <functional>
+#include <type_traits>
 #include <limits>
 #include <memory>
 #include <string>
@@ -17,18 +18,25 @@
 namespace chiasm::storage {
 // The I/O block is a unit of storage only. An alignment longer than the
 // block receives an extent of its own and is never truncated or split.
-template<class T> struct Pages {
+// Closed rows outlive all temporary arrays of a tile. A full physical
+// page in such a row must not pin unrelated temporary heap blocks.
+struct Retained {};
+template<class T,class Term=void> struct Pages {
     using value_type=T;
     static bool heap(size_t bytes){
         if constexpr(alignof(T)>alignof(std::max_align_t)){
             static const auto page=::sysconf(_SC_PAGESIZE);
             if(page<=0||page%alignof(T)!=0)return true;
         }
+        if constexpr(std::is_same_v<Term,Retained>){
+            static const auto granularity=::sysconf(_SC_PAGESIZE);
+            return granularity<=0 || bytes<size_t(granularity);
+        }
         return bytes<(size_t(1) << 22);
     }
     Pages()=default;
-    template<class U> Pages(const Pages<U>&) noexcept {}
-    template<class U> bool operator==(const Pages<U>&)const noexcept{return true;}
+    template<class U> Pages(const Pages<U,Term>&) noexcept {}
+    template<class U> bool operator==(const Pages<U,Term>&)const noexcept{return true;}
     T* allocate(size_t n){
         if(n>std::numeric_limits<size_t>::max()/sizeof(T))throw std::bad_array_new_length();
         const auto bytes=n*sizeof(T);
@@ -46,6 +54,7 @@ template<class T> struct Pages {
     }
 };
 template<class T> using Array=std::vector<T,Pages<T>>;
+template<class T> using Snapshot=std::vector<T,Pages<T,Retained>>;
 
 // Each view owns the page on which its sequence lies. Moving a read out
 // of the active set can release its page, not the other live pages. A

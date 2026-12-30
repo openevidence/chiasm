@@ -96,9 +96,9 @@ struct Foreign {
         const double rx = std::max(r, 0.3), d_eff = std::min(m, T);
         return std::max(core(rx, d_eff, s), -30.0) - std::log(rx);
     }
-    double base(const Feat& f, const Bal& l, bool is_hom = false) const {  // log P(counts | foreign) - log P(counts | home)
+    double base(const Feat& f, const Bal& l, bool /*is_hom*/ = false) const {  // log P(counts | foreign) - log P(counts | home)
         const double A = std::max(0.3, (double)f.wa + f.wa2), R = f.wr, T = A + R, ch = lgam(T + 1) - lgam(A + 1) - lgam(R + 1);
-        return lnn_ref(R + 0.5, T, D0, sg, is_hom) - std::log(std::max(A, 1.0) * 4.6) - (lnn(T, D0, sg) + ch + mixed(l));
+        return lnn(R + 0.5, D0, sg) - std::log(std::max(A, 1.0) * 4.6) - (lnn(T, D0, sg) + ch + mixed(l));
     }
     // Same physical count likelihood under a segmented integer copy-number state cn >= 2 (expected depth D_seg = D0 * cn / 2, discrete m/cn dosages)
     double base_cn(const Feat& f, bool is_hom, int cn) const {
@@ -473,6 +473,27 @@ struct Foreign {
         const double x = far(c, snp);
         return {c.pos, std::clamp(number(c, snp, cn) + x + maps(c), -50.0, 50.0), x};
     }
+    // The same for a change that some of the cells of a tumour have. These lost and gained copies, so that any share of the reads can show it. c: the change
+    // by itself, with its reads
+    double number(const Call& c, bool snp, const Growth& g, int cn = 2) const {
+        const int c_eff = std::max(2, cn);
+        if (!snp) return depth_llr_cn(std::exp2((double)c.ft.ld) * dcal, c_eff);
+        auto one = [&](const Foreign& F, const Feat& f) {
+            const double d_seg = F.D0 * (0.5 * (double)c_eff);
+            const double A = f.wa, R = f.wr, T = std::max(0.3, A + R), ways = lgam(T + 1) - lgam(A + 1) - lgam(R + 1);
+            return F.lnn(R + 0.5, d_seg, F.sg) - std::log(std::max(A, 1.0) * 4.6) - (F.lnn(T, d_seg, F.sg) + ways + g.shown(A, T));
+        };
+        if (parts.empty()) return one(*this, c.ft);
+        double s = 0;
+        for (size_t m = 0; m < parts.size(); ++m)
+            if (m < c.ft.by.size())
+                if (const Feat& f = c.ft.by[m]; f.na) s += one(parts[m], f);
+        return s;
+    }
+    Sign sign(const Call& c, bool snp, const Growth& g, int cn = 2) const {
+        const double x = far(c, snp);
+        return {c.pos, std::clamp(number(c, snp, g, cn) + x + maps(c), -50.0, 50.0), x};
+    }
 };
 inline bool is_snp(const Call& c) {
     if (c.ref.size() != 1) return false;
@@ -482,8 +503,10 @@ inline bool is_snp(const Call& c) {
 }
 // Marks every call of a stretch of sequence, in order of position, with the log-odds that it is a difference of a foreign copy. For relatives, by person:
 // a copy that the reference lacks belongs to the genome of all of them, and so the reads of each tell about it, although a sequence is as far from the
-// reference, and maps as badly, in one of them as in the other. F: laws of each person
-inline void score_origin(const std::vector<std::pair<Call*, size_t>>& all, const std::vector<const Foreign*>& F, int span) {
+// reference, and maps as badly, in one of them as in the other. F: laws of each person. fresh: the places at which person `of`, a tumour, has changed;
+// the differences of foreign copies look like new changes if the tumour has more reads of these than the healthy cells
+inline void score_origin(const std::vector<std::pair<Call*, size_t>>& all, const std::vector<const Foreign*>& F, int span, std::vector<Call>* fresh = nullptr,
+                         size_t of = 0, const Growth& growth = {}) {
     typedef std::tuple<int, std::string, std::vector<std::string>> Key;
     struct Place {
         double number = 0, maps = 0, far = 0, reads = 0;  // sum over the persons, and means over their reads
@@ -562,8 +585,10 @@ inline void score_origin(const std::vector<std::pair<Call*, size_t>>& all, const
         }
         return cn;
     };
+    std::vector<int> cn_of;
     for (size_t p = 0; p < all.size(); ++p) {
         const auto cn_p = segment_cn(all[p].first, all[p].second, *F[p]);
+        if (fresh && p == of) cn_of = cn_p;
         for (size_t i = 0; i < all[p].second; ++i) {
             const Call& c = all[p].first[i];
             Place& x = places[key(c)];
@@ -594,6 +619,57 @@ inline void score_origin(const std::vector<std::pair<Call*, size_t>>& all, const
             } else q = K.at(c.pos, k);
             c.origin = F[p]->origin(s, q);
         }
+    }
+    if (!fresh) return;
+    // whether a new change lies in a stretch of foreign copies, the other new ones around it tell as well
+    struct New {
+        Foreign::Sign s;
+        Renewed* to;
+        bool snp;
+    };
+    std::vector<New> w;
+    for (auto& c : *fresh)
+        for (size_t k = 0; k < c.grown.size(); ++k) {
+            if (!(c.grown[k].none > 0)) continue;
+            Call x;
+            x.pos = c.pos;
+            x.ref = c.ref;
+            x.alt = {c.alt[k]};
+            x.ft = c.grown[k].ft;
+            x.g1 = 1;
+            const bool snp = is_snp(x);
+            int cn_here = 2;
+            if (!cn_of.empty() && of < all.size()) {
+                const Call* A = all[of].first;
+                const size_t n = all[of].second;
+                const size_t idx = (size_t)(std::lower_bound(A, A + n, c.pos, [](const Call& a, int p) { return a.pos < p; }) - A);
+                const size_t best = idx == 0 ? 0 : (idx >= n ? n - 1 : (c.pos - A[idx - 1].pos <= A[idx].pos - c.pos ? idx - 1 : idx));
+                if (A[best].tid == c.tid && std::abs(A[best].pos - c.pos) <= 50000) cn_here = cn_of[best];
+            }
+            w.push_back({F[of]->sign(x, snp, growth, cn_here), &c.grown[k], snp});
+            // the healthy cells have a foreign copy as well
+            w.back().s.all = std::clamp(w.back().s.all + c.grown[k].stands, -50.0, 50.0);
+        }
+    if (w.empty()) return;
+    std::vector<std::pair<Foreign::Sign, int>> u;  // the number of the new change, or -1
+    for (auto& s : v) u.push_back({s, -1});
+    for (size_t i = 0; i < w.size(); ++i)
+        if (w[i].snp) u.push_back({w[i].s, (int)i});
+    std::stable_sort(u.begin(), u.end(), [](const auto& a, const auto& b) { return a.first.pos < b.first.pos; });
+    v.clear();
+    for (auto& x : u) v.push_back(x.first);
+    Foreign::Chain K = F[of]->chain(v, span);
+    K.run();
+    std::vector<Foreign::Kind> q(w.size());
+    for (size_t i = 0; i < u.size(); ++i)
+        if (const int k = u[i].second; k >= 0) {
+            q[k] = i ? K.on(K.f[i - 1], v[i].pos - v[i - 1].pos) : K.pi;
+            for (int j = 0; j < 3; ++j) q[k][j] *= K.b[i][j];
+        }
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (!w[i].snp) q[i] = K.at(w[i].s.pos, std::lower_bound(v.begin(), v.end(), w[i].s.pos, [](const Foreign::Sign& a, int x) { return a.pos < x; }) - v.begin());
+        const double all = q[i][0] + q[i][1] + q[i][2];
+        w[i].to->alien = std::clamp(w[i].s.all + std::log(q[i][Foreign::FOREIGN] / all / F[of]->p + 1e-300), -60.0, 60.0);
     }
 }
 inline void score_origin(Call* A, size_t n, const Foreign& F, int span) { score_origin({{A, n}}, {&F}, span); }

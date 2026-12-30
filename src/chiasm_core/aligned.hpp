@@ -1,10 +1,6 @@
 #pragma once
 #include "hap/hapframe.hpp"
-#include <cerrno>
-#include <filesystem>
 #include <limits>
-#include <system_error>
-#include <unistd.h>
 
 namespace chiasm {
 // All likelihoods, from an aliased k-mer to a long split alignment, see
@@ -76,16 +72,26 @@ class ReadRange {
         const Axis::Source& source;
         std::array<std::pair<int, std::shared_ptr<const hap::Endpoints::Page>>, 2> pages;
         explicit Partners(const Axis::Source& s) : source(s) {}
-        // Thread-local reused HTS handle keyed by (bam, ref): avoids reloading .bai/.crai per chunk!
-        static hap::Files& tls_file(const std::string& bam, const std::string& ref) {
-            struct Handle { std::string bam, ref; std::unique_ptr<hap::Files> f; };
-            thread_local Handle h;
-            if (!h.f || h.bam != bam || h.ref != ref) {
-                auto nf = std::make_unique<hap::Files>();
-                nf->open(bam, ref);
-                h = {bam, ref, std::move(nf)};
+        std::list<std::unique_ptr<hap::Files>> reader;
+        ~Partners() {
+            if (!reader.empty()) {
+                auto& pool = *source.readers;
+                std::lock_guard hold(pool.lock);
+                pool.idle.splice(pool.idle.end(), reader);
             }
-            return *h.f;
+        }
+        hap::Files& stream() {
+            if (reader.empty()) {
+                auto& pool = *source.readers;
+                std::lock_guard hold(pool.lock);
+                if (!pool.idle.empty()) reader.splice(reader.end(), pool.idle, pool.idle.begin());
+            }
+            if (reader.empty()) {
+                auto file = std::make_unique<hap::Files>();
+                file->open(source.bam, source.ref, source.index);
+                reader.push_back(std::move(file));
+            }
+            return *reader.front();
         }
         int64_t span(const bam1_t* b) {
             const auto& c = b->core;
@@ -94,7 +100,7 @@ class ReadRange {
             if (!slot.second || slot.first != c.mtid || slot.second->number != number) {
                 slot.first = c.mtid;
                 slot.second = source.endpoints->get(c.mtid, number, [&](hap::Endpoints::Page& data) {
-                    auto& file = tls_file(source.bam, source.ref);
+                    auto& file = stream();
                     const int64_t a = number * Axis::block;
                     std::unique_ptr<hts_itr_t, decltype(&hts_itr_destroy)> it(
                         sam_itr_queryi(file.idx, c.mtid, a, a + Axis::block), &hts_itr_destroy);
@@ -208,74 +214,33 @@ class ReadRange {
         if (!spare) throw std::bad_alloc();
         return std::move(spare);
     }
-    // The reference coordinate after reflection depends on bam_endpos(),
-    // not the order of starts in the file. Keep the exact input (including
-    // the auxiliary field) in a byte stream and sort only offsets. Memory
-    // for decoded rows is then determined by one group of tied starts.
+    // Reflection orders by the other endpoint. When the ordinary indexed
+    // slab would need more than the resident buffer, read a shorter exact
+    // interval. No row is exposed before its whole tie group is known.
+    // A single coordinate is indivisible, even for extremely deep ties.
     class Payload {
-        static constexpr size_t buffer = 64U << 20; // in-RAM slab budget before optional spill
-        int fd = -1;
-        off_t written = 0;
-        std::vector<uint8_t> tail, staging;
-        static void error(const char* what) {
-            const int code = errno;
-            throw std::system_error(code, std::generic_category(), what);
-        }
-        void move_bytes(uint8_t* data, size_t n, off_t at, bool save) {
-            while (n) {
-                const size_t count = std::min(n, size_t(std::numeric_limits<ssize_t>::max()));
-                const ssize_t got = save ? ::pwrite(fd, data, count, at) : ::pread(fd, data, count, at);
-                if (got < 0 && errno == EINTR) continue;
-                if (got < 0) error("Alignment buffer I/O");
-                if (!got) throw std::runtime_error("Short alignment buffer I/O");
-                at += got;
-                data += got;
-                n -= size_t(got);
-            }
-        }
-        void flush() {
-            if (fd < 0) {
-                auto name = (std::filesystem::temp_directory_path() / "align-XXXXXX").string();
-                fd = ::mkstemp(name.data());
-                if (fd < 0) error("Cannot open temporary alignment buffer");
-                if (::unlink(name.c_str()) < 0) error("Cannot unlink temporary alignment buffer");
-            }
-            move_bytes(tail.data(), tail.size(), written, true);
-            written += tail.size();
-            tail.clear();
-        }
         static constexpr size_t prefix = sizeof(bam1_core_t) + sizeof(bam1_t::id);
+        std::vector<uint8_t> tail;
     public:
-        Payload() = default;
-        Payload(const Payload&) = delete;
-        Payload& operator=(const Payload&) = delete;
-        ~Payload() { if (fd >= 0) ::close(fd); }
-        void reset() { tail.clear(); written = 0; }
-        off_t put(const bam1_t& b) {
+        static constexpr size_t buffer = 64U << 20; // bytes per reflected reader, I/O only
+        void reset() { tail.clear(); }
+        bool fits(const bam1_t& b) const {
             if (b.l_data < 0) throw std::runtime_error("Negative alignment size");
-            const size_t n = prefix + size_t(b.l_data);
-            if (!tail.empty() && tail.size() + n > buffer) flush();
-            const off_t start = written + off_t(tail.size());
-            if (uintmax_t(n) > uintmax_t(std::numeric_limits<off_t>::max()-start))
-                throw std::overflow_error("Alignment data exceeds file offset range");
-            const size_t p = tail.size();
-            tail.resize(p+n);
+            return prefix + size_t(b.l_data) <= buffer && tail.size() <= buffer - prefix - size_t(b.l_data);
+        }
+        size_t put(const bam1_t& b) {
+            if (b.l_data < 0) throw std::runtime_error("Negative alignment size");
+            const size_t p = tail.size(), n = prefix + size_t(b.l_data);
+            if (n > tail.max_size() - p) throw std::length_error("Too much data at one alignment coordinate");
+            tail.resize(p + n);
             auto* ptr = tail.data() + p;
             std::memcpy(ptr, &b.core, sizeof(b.core));
             std::memcpy(ptr+sizeof(b.core), &b.id, sizeof(b.id));
             if (b.l_data) std::memcpy(ptr+prefix, b.data, b.l_data);
-            return start;
+            return p;
         }
-        void get(off_t start, int bytes, bam1_t* dest) {
-            const size_t n = prefix + size_t(bytes);
-            uint8_t* ptr;
-            if (start >= written) {
-                ptr = tail.data() + size_t(start-written);
-            } else {
-                if (staging.size() < n) staging.resize(n);
-                ptr = staging.data();
-                move_bytes(ptr, n, start, false);
-            }
+        void get(size_t start, int bytes, bam1_t* dest) {
+            uint8_t* ptr = tail.data() + start;
             bam1_t view{};
             std::memcpy(&view.core, ptr, sizeof(view.core));
             std::memcpy(&view.id, ptr+sizeof(view.core), sizeof(view.id));
@@ -285,7 +250,7 @@ class ReadRange {
             dest->id = view.id;
         }
     } payload;
-    struct Address { int64_t pos; off_t offset; int length; };
+    struct Address { int64_t pos; size_t offset; int length; };
     std::vector<Address> order;
     size_t head = 0;
 
@@ -307,26 +272,37 @@ class ReadRange {
         // Reflection sorts ends instead of starts. Consume the reversed
         // order in slabs as wide as the finest ordinary BAM index bins,
         // growing them to accommodate long reads. This affects only I/O.
-        const int64_t last = std::min(stop,cursor+slab);
-        slab = Axis::block;
-        Iter it(sam_itr_queryi(index, tid, axis.start(cursor, last), axis.stop(cursor, last)), &hts_itr_destroy);
-        if (!it) throw std::runtime_error("Could not open indexed alignment interval");
+        int64_t last = std::min(stop, cursor + slab);
         rows.clear();
-        next_row = 0;
-        payload.reset();
-        order.clear();
-        head = 0;
+        next_row = head = 0;
         for (;;) {
-            auto b = acquire();
-            int ret = sam_itr_next(fp, it.get(), b.get());
-            if (ret < -1) throw std::runtime_error("Incomplete alignment interval");
-            if (ret < 0) break;
-            const auto& c = b->core;
-            const int64_t pos = axis.length - bam_endpos(b.get());
-            slab = std::max<int64_t>(slab,c.l_qseq);
-            if (cursor != begin && pos < cursor) continue;
-            order.push_back({pos, payload.put(*b), b->l_data});
-            spare = std::move(b);
+            auto it = Iter(sam_itr_queryi(index,tid,axis.start(cursor,last),axis.stop(cursor,last)),&hts_itr_destroy);
+            if (!it) throw std::runtime_error("Could not open indexed alignment interval");
+            payload.reset();
+            order.clear();
+            int64_t width = Axis::block;
+            bool repeat = false;
+            for (;;) {
+                auto b = acquire();
+                int ret = sam_itr_next(fp, it.get(), b.get());
+                if (ret < -1) throw std::runtime_error("Incomplete alignment interval");
+                if (ret < 0) break;
+                const int64_t pos = axis.length - bam_endpos(b.get());
+                width = std::max<int64_t>(width, b->core.l_qseq);
+                if (cursor == begin || pos >= cursor) {
+                    if (last - cursor > 1 && !payload.fits(*b)) {
+                        last = cursor + (last - cursor) / 2;
+                        repeat = true;
+                        break;
+                    }
+                    order.push_back({pos, payload.put(*b), b->l_data});
+                }
+                spare = std::move(b);
+            }
+            if (!repeat) {
+                slab = last - cursor < std::min(stop - cursor, slab) ? last - cursor : width;
+                break;
+            }
         }
         std::sort(order.begin(), order.end(), [](auto a, auto b) {
             return std::tie(a.pos,a.offset) < std::tie(b.pos,b.offset);

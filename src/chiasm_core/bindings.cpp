@@ -8,6 +8,7 @@
 #include "caller.hpp"
 #include "native_align.hpp"
 #include "trio_joint.hpp"
+#include "somatic.hpp"
 
 namespace py = pybind11;
 
@@ -266,6 +267,31 @@ PYBIND11_MODULE(_core, m) {
        py::arg("threads") = 8, py::arg("verbose") = false,
        py::arg("more_bams") = std::array<std::vector<std::string>, 3>());
 
+    m.def("run_somatic", [](const std::vector<std::string>& tumor_bams,
+                            const std::vector<std::string>& normal_bams,
+                            const std::string& ref_path,
+                            const std::string& out_vcf,
+                            const std::string& region,
+                            const std::string& tumor_name,
+                            const std::string& normal_name,
+                            int threads,
+                            bool verbose) {
+        chiasm::SomaticConfig cfg;
+        cfg.tumour = tumor_bams;
+        cfg.healthy = normal_bams;
+        cfg.ref = ref_path;
+        cfg.out = out_vcf;
+        cfg.region = region;
+        cfg.names[0] = tumor_name;
+        cfg.names[1] = normal_name;
+        cfg.threads = threads;
+        cfg.verbose = verbose;
+        py::gil_scoped_release release;
+        return chiasm::run_somatic_call(cfg);
+    }, py::arg("tumor_bams"), py::arg("normal_bams"), py::arg("ref_path"), py::arg("out_vcf"),
+       py::arg("region") = "", py::arg("tumor_name") = "TUMOR", py::arg("normal_name") = "NORMAL",
+       py::arg("threads") = 8, py::arg("verbose") = false);
+
     m.def("log_betabinom", [](int k, int n, double alpha, double beta) -> double {
         if (n < 0 || k < 0 || k > n) throw py::value_error("log_betabinom requires 0 <= k <= n");
         if (!std::isfinite(alpha) || alpha <= 0.0) throw py::value_error("log_betabinom requires finite alpha > 0");
@@ -305,4 +331,12 @@ PYBIND11_MODULE(_core, m) {
     }, py::arg("read_seq"), py::arg("hap_seq"), py::arg("channel"), py::arg("strand") = 0);
 
     m.def("convex_rl_deconvolve", &chiasm::convex_rl_deconvolve);
+
+    m.def("index_vcf_bgzf", [](const std::string& path) -> int {
+        int rc = tbx_index_build(path.c_str(), 0, &tbx_conf_vcf);
+        if (rc != 0) {
+            throw std::runtime_error("tbx_index_build failed for " + path + " (rc=" + std::to_string(rc) + ")");
+        }
+        return rc;
+    }, py::arg("path"));
 }

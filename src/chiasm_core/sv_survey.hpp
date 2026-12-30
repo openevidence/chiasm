@@ -3,6 +3,7 @@
 #include "aligned.hpp"
 #include <htslib/sam.h>
 #include <span>
+#include <cstring>
 #include <charconv>
 #include <compare>
 #include <unordered_set>
@@ -91,31 +92,144 @@ inline Event positions(std::string_view ref,int k,double e,std::int64_t begin,st
     return {{l,r},{std::min(l,span.first),std::max(r,span.last)},name,begin,end-begin,std::move(v)};
 }
 
-// A direct change requires the same minimum number of independent
-// physical templates as a report. A molecule can have multiple gaps or
-// overlapping ends at the same cut; track its multiplicity explicitly.
-inline std::vector<Interval> coincident(const std::vector<Event>& v) {
-    std::vector<std::tuple<std::int64_t,size_t,int>> edges; edges.reserve(2*v.size());
-    for(const auto& t:v) {
-        edges.emplace_back(t.range.first,t.id,1);
-        edges.emplace_back(t.range.last,t.id,-1);
+// At a start coordinate, the right limit of simultaneous support by K
+// distinct templates is their Kth largest last coordinate. A discarded
+// end can never improve this limit: starts are nondecreasing and a later
+// observation of the same template can enter the frontier independently.
+class Support {
+    struct Owner {
+        std::string_view name;
+        std::int64_t last=std::numeric_limits<std::int64_t>::min();
+    };
+    std::array<Owner,min_molecules> live{};
+    std::vector<Interval> core;
+public:
+    void observe(Interval span,std::string_view name) {
+        if(span.last<=live.back().last || span.last<=span.first) return;
+        size_t i=0;
+        for(;i+1<live.size() && live[i].name!=name;++i) {}
+        if(live[i].last>=span.last)return;
+        while(i && live[i-1].last<span.last) { live[i]=live[i-1];--i; }
+        live[i]={name,span.last};
+        auto end=live.back().last;
+        if(end<=span.first)return;
+        if(!core.empty() && core.back().last>=span.first)core.back().last=end;
+        else core.push_back({span.first,end});
     }
-    std::sort(edges.begin(),edges.end());
-    std::map<size_t,int> count;
-    std::vector<Interval> result;
-    for(size_t j=0;j<edges.size();) {
-        auto cut=std::get<0>(edges[j]);
-        bool was=count.size()>=min_molecules;
-        do {
-            auto [x,id,d]=edges[j++];
-            if(!(count[id]+=d)) count.erase(id);
-        } while(j<edges.size() && std::get<0>(edges[j])==cut);
-        bool active=count.size()>=min_molecules;
-        if(!was && active) result.push_back({cut,cut});
-        if(was && !active) result.back().last=cut;
+    auto finish()&& {return std::move(core);}
+};
+
+// A closed survey tile no longer needs the name dictionary, event
+// buffers or temporary alignment fields. Store the retained rows and all
+// their exact strings together. Integer offsets survive a tile move.
+// The fixed nucleotide alphabet has 5^3 distinct triples. One byte per
+// triple leaves a marker for literal bytes outside the alphabet. The
+// stored length is the original, not the number of bytes in the tape.
+struct Spelling {
+    const char* start;
+    size_t length;
+    static constexpr char alphabet[]="ACGTN";
+    static constexpr unsigned literal=125;
+    template<class Storage>
+    static void save(Storage& text,std::string_view s) {
+        static const auto number=[] {
+            std::array<uint8_t,256> t;t.fill(5);
+            for(uint8_t i=0;i<5;++i)t[unsigned(alphabet[i])]=i;
+            return t;
+        }();
+        for(size_t i=0;i<s.size();i+=3){
+            const auto n=std::min<size_t>(3,s.size()-i);
+            const unsigned a=number[uint8_t(s[i])];
+            const unsigned b=n>1?number[uint8_t(s[i+1])]:0;
+            const unsigned c=n>2?number[uint8_t(s[i+2])]:0;
+            if(a<5 && b<5 && c<5)text.push_back(char((a*5+b)*5+c));
+            else {
+                text.push_back(char(literal));
+                for(size_t j=0;j<n;++j)text.push_back(s[i+j]);
+            }
+        }
     }
-    return result;
-}
+    std::string_view unpack(std::string& buffer) const {
+        static const auto triples=[] {
+            std::array<std::array<char,3>,literal> t;
+            for(unsigned i=0;i<literal;++i)t[i]={alphabet[i/25],alphabet[i/5%5],alphabet[i%5]};
+            return t;
+        }();
+        auto* p=start;buffer.resize(length);
+        for(size_t i=0;i<length;i+=3){
+            const size_t n=std::min<size_t>(3,length-i);
+            const unsigned a=uint8_t(*p++);
+            if(a<literal)std::memcpy(buffer.data()+i,triples[a].data(),n);
+            else {std::memcpy(buffer.data()+i,p,n);p+=n;}
+        }
+        return buffer;
+    }
+};
+
+struct Records {
+    struct Part {size_t begin,size;};
+    struct Row {
+        Interval range,extent;
+        std::int64_t cut;
+        Part name,changed;
+    };
+    storage::Snapshot<char> text;
+    storage::Snapshot<Row> rows;
+    std::string_view view(Part p) const {
+        return p.size?std::string_view(text.data()+p.begin,p.size):std::string_view{};
+    }
+    Spelling changed(Part p)const {
+        return {p.size?text.data()+p.begin:nullptr,p.size};
+    }
+    void fill(const std::vector<Event>& events,const std::unordered_map<std::string,size_t>& names) {
+        size_t bytes=0;
+        auto count=[&](size_t n){
+            if(n>text.max_size()-bytes)throw std::length_error("Event registry overflow");
+            bytes+=n;
+        };
+        for(auto& [name,id]:names)count(name.size());
+        for(auto& e:events){count(e.changed.size());count((e.changed.size()+2)/3);}
+        text.reserve(bytes);rows.reserve(events.size());
+        auto save=[&](const std::string& s){
+            Part p{text.size(),s.size()};text.insert(text.end(),s.begin(),s.end());return p;
+        };
+        std::vector<Part> labels(names.size());
+        for(auto& [name,id]:names)labels[id]=save(name);
+        for(auto& e:events){
+            Part p{text.size(),e.changed.size()};
+            Spelling::save(text,e.changed);
+            rows.push_back({e.range,e.extent,e.cut,labels[e.id],p});
+        }
+        std::sort(rows.begin(),rows.end(),[](const Row& a,const Row& b){return a.range.first<b.range.first;});
+    }
+};
+
+// Merge starts directly from the tiles. The name comparison is literal,
+// not an index local to a tile or the fingerprint of the read.
+struct Overlap {
+    std::vector<const Records*> tiles;
+    void include(const Records& r){if(!r.rows.empty())tiles.push_back(&r);}
+    std::vector<Interval> cores() const {
+        struct Cursor {const Records* data;size_t i;};
+        auto later=[](const Cursor& a,const Cursor& b){
+            return a.data->rows[a.i].range.first>b.data->rows[b.i].range.first;
+        };
+        std::vector<Cursor> heap;
+        for(auto r:tiles)heap.push_back({r,0});
+        std::make_heap(heap.begin(),heap.end(),later);
+        Support covered;
+        while(!heap.empty()){
+            std::pop_heap(heap.begin(),heap.end(),later);
+            auto& cur=heap.back();auto& v=*cur.data;
+            do {
+                auto& e=v.rows[cur.i++];covered.observe(e.range,v.view(e.name));
+            } while(cur.i<v.rows.size() && (heap.size()==1 || !later(cur,heap.front())));
+            if(cur.i==v.rows.size())heap.pop_back();
+            else std::push_heap(heap.begin(),heap.end(),later);
+        }
+        return std::move(covered).finish();
+    }
+};
 
 // Adjacent occurrences suffice to test uniqueness in any enclosing
 // interval. Unknown bases never define an anchor. Search outward only
@@ -123,34 +237,49 @@ inline std::vector<Interval> coincident(const std::vector<Event>& v) {
 class Neighbors {
     const int k;
     std::string_view sequence;
-    std::vector<std::int64_t> prev,next;
+    std::vector<std::int64_t> prev,next,last;
+    size_t slot(std::string_view word) const {
+        size_t h=std::hash<std::string_view>{}(word)&(last.size()-1);
+        while(last[h]>=0 && sequence.substr(last[h],k)!=word)h=(h+1)&(last.size()-1);
+        return h;
+    }
 public:
     Neighbors(std::string_view s,int w):k(w),sequence(s),prev(s.size(),-1),next(s.size(),std::int64_t(s.size())) {
         // One position is sufficient for a key. At most half full; only
         // literal equality links occurrences, even if hashes collide.
-        std::vector<std::int64_t> last(std::bit_ceil(s.size()*2),-1);
+        last.assign(std::bit_ceil(s.size()*2),-1);
         std::int64_t known=0;
         for(std::int64_t j=0;j<std::int64_t(s.size());++j) {
             known=s[j]=='N'?0:known+1;
             auto i=j+1-k;
             if(i<0) continue;
             if(known<k) { prev[i]=next[i]=i; continue; }
-            const auto token=s.substr(i,k);
-            size_t h=std::hash<std::string_view>{}(token)&(last.size()-1);
-            while(last[h]>=0 && s.substr(last[h],k)!=token) h=(h+1)&(last.size()-1);
+            const auto h=slot(s.substr(i,k));
             if(auto x=last[h];x>=0) {prev[i]=x;next[x]=i;}
             last[h]=i;
         }
     }
-    Interval expand(Interval changes,Interval extent,const std::vector<std::string_view>& variants) const {
+    Interval expand(Interval changes,Interval extent,const std::vector<Spelling>& variants) const {
         auto [lo,hi]=extent;
         if(hi-lo<k) return extent;
         auto i=std::min(changes.first,hi-k),j=std::max(changes.last,lo+k);
-        std::unordered_set<std::string_view> alternative;
-        for(auto s:variants) for(std::size_t x=0;x+k<=s.size();++x)
-            alternative.insert(s.substr(x,k));
+        // Only reference words can ever be queried. Use their exact slots
+        // for membership, streaming one alternative at a time. A word
+        // absent from the reference occupies no space in this index.
+        constexpr size_t width=std::numeric_limits<uint64_t>::digits;
+        std::vector<uint64_t> marked((last.size()+width-1)/width);
+        std::string buffer;
+        for(auto row:variants){
+            auto s=row.unpack(buffer);
+            for(size_t x=0;x+k<=s.size();++x){
+                auto h=slot(s.substr(x,k));
+                if(last[h]>=0)marked[h/width]|=uint64_t(1)<<(h%width);
+            }
+        }
         auto overlaps=[&](std::int64_t x){
-            return prev[x]>=lo || next[x]<=hi-k || alternative.contains(sequence.substr(x,k));
+            if(prev[x]>=lo || next[x]<=hi-k)return true;
+            const auto h=slot(sequence.substr(x,k));
+            return bool((marked[h/width]>>(h%width))&1);
         };
         while(i>lo&&overlaps(i))--i;
         while(j<hi&&overlaps(j-k))++j;
@@ -165,23 +294,23 @@ struct Span {
 struct Neighborhood {
     Interval range,extent;
     std::int64_t owner=std::numeric_limits<std::int64_t>::max();
-    std::vector<std::string_view> variants;
+    std::vector<Spelling> variants;
 };
 // Form the shared cores before collecting their outer contexts. An
 // alignment that brings multiple events into a core still contributes
 // exactly one template to its coverage. The owner is a physical cut on
 // a contributing read, so every end spanning the interval also spans it.
-inline std::vector<Neighborhood> neighborhoods(const std::vector<Event>& events) {
-    auto core=coincident(events);
+inline std::vector<Neighborhood> neighborhoods(const Overlap& events) {
+    auto core=events.cores();
     std::vector<Neighborhood> out;out.reserve(core.size());
-    for(auto c:core) out.push_back({c,c});
-    for(const auto& e:events) {
+    for(auto c:core) out.push_back(Neighborhood{c,c,std::numeric_limits<std::int64_t>::max(),{}});
+    for(const auto* r:events.tiles)for(const auto& e:r->rows) {
         auto it=std::lower_bound(core.begin(),core.end(),e.range.first,
                                  [](Interval s,std::int64_t pos){return s.last<=pos;});
         for(;it!=core.end() && it->first<e.range.last;++it) {
             auto& q=out[it-core.begin()];
             q.range.include(e.range);q.extent.include(e.extent);
-            q.variants.push_back(e.changed);
+            q.variants.push_back(r->changed(e.changed));
             q.owner=std::min(q.owner,e.cut);
         }
     }
@@ -190,7 +319,7 @@ inline std::vector<Neighborhood> neighborhoods(const std::vector<Event>& events)
 // Lookup batches follow the input tiling only to bound memory. Every
 // interval uses its own complete physical extent to test uniqueness.
 template<class Fetch>
-std::vector<Span> windows(const std::vector<Event>& events,int k,std::int64_t tile,Fetch fetch) {
+std::vector<Span> windows(const Overlap& events,int k,std::int64_t tile,Fetch fetch) {
     auto v=neighborhoods(events);
     for(size_t i=0;i<v.size();) {
         size_t j=i+1;
@@ -344,17 +473,9 @@ struct Active {
     std::vector<End> ends;
 };
 struct Registry {
-    std::vector<Event> events;
-    std::unordered_map<std::string,size_t> names;
-    std::vector<Mark> marks;
+    Records records;
+    storage::Snapshot<Mark> marks;
     size_t rows=0;
-    // Compact names globally only on reads with divergent tracts. Two
-    // ends which fall in different tiles still denote the same template.
-    void collect(std::vector<Event>& all,std::unordered_map<std::string_view,size_t>& index) const {
-        std::vector<size_t> remap(names.size());
-        for(const auto& [name,id]:names) remap[id]=index.try_emplace(name,index.size()).first->second;
-        for(const auto& c:events) { all.push_back(c); all.back().id=remap[c.id]; }
-    }
 };
 // Minimal containing intervals of surveyed SV events: a read that does not
 // span any minimal event interval can never contribute phase to any cut.
@@ -533,7 +654,8 @@ public:
 
 class Survey {
     Arms arms;
-    Registry data;
+    std::vector<Event> events;
+    std::unordered_map<std::string,size_t> names;
     std::vector<std::uint32_t> physical;
 public:
     static bool eligible(const bam1_t* b) {
@@ -552,11 +674,11 @@ public:
         if(m.first+k>=core.last || m.last-k<core.first || std::max<std::int64_t>(m.last-m.first,b->core.l_qseq)<2*k+min_size) return;
         auto [origin,ref]=buffer.region(m.first-k,m.last+k,fetch);
         m.first-=origin;m.last-=origin;
-        size_t before=data.events.size();
-        m.changes(ref,k,e,0,data.events);
+        size_t before=events.size();
+        m.changes(ref,k,e,0,events);
         size_t valid=before;
-        for(size_t i=before;i<data.events.size();++i) {
-            auto q=std::move(data.events[i]);q.cut+=origin;
+        for(size_t i=before;i<events.size();++i) {
+            auto q=std::move(events[i]);q.cut+=origin;
             // A second genomic segment may confirm flanks of a
             // primary junction, but is not a second primary chart.
             if(q.cut+q.delta<b->core.pos || q.cut>bam_endpos(b))continue;
@@ -565,25 +687,27 @@ public:
             q.extent=q.extent.shifted(origin);
             // positions() already adds one k-word flank on each side; keep exact
             // flank width so noisy Q20 ONT heterozygous SVs are not over-diluted.
-            data.events[valid++]=std::move(q);
+            events[valid++]=std::move(q);
         }
-        data.events.resize(valid);
+        events.resize(valid);
         if(valid==before) return;
-        size_t id=data.names.try_emplace(bam_get_qname(b),data.names.size()).first->second;
-        for(size_t i=before;i<valid;++i) data.events[i].id=id;
+        size_t id=names.try_emplace(bam_get_qname(b),names.size()).first->second;
+        for(size_t i=before;i<valid;++i) events[i].id=id;
     }
     template<class Covers>
     Registry finish(const std::vector<std::int64_t>& block,const std::vector<float>& phase,Covers covers) && {
-        if(data.events.empty()) return {};
-        const Footprints events(data.events);
+        if(events.empty()) return {};
+        Registry data;
+        data.records.fill(events,names);
+        const Footprints footprints(events);
         data.rows=physical.size();
         if(data.rows>std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Oversized alignment tile");
         for(size_t j=0;j<physical.size();++j) {
             const auto id=physical[j];
-            if(id<block.size() && block[id]>0 && id<phase.size() && phase[id]!=.5f && covers(id,events))
+            if(id<block.size() && block[id]>0 && id<phase.size() && phase[id]!=.5f && covers(id,footprints))
                 data.marks.push_back({block[id],std::uint32_t(j),phase[id]});
         }
-        return std::move(data);
+        return data;
     }
 };
 // The owner always lies in its interval, so an alignment which spells it

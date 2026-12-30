@@ -158,7 +158,9 @@ struct Ancestry {
                 }
             auto round = [&] {
                 std::vector<Acc> a(T.size());  // one round of learning; returns the logarithm of the posterior before it
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
+#endif
                 for (size_t i = 0; i < T.size(); ++i) pass(*T[i], d, &a[i], nullptr);
                 Acc s;
                 for (auto& x : a) {

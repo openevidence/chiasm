@@ -57,9 +57,9 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_BEFORE_ALL_LINUX: "dnf install -y zlib-devel bzip2-devel xz-devel bzip2 && CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib bash {project}/scripts/build_htslib.sh"
-          CIBW_BEFORE_ALL_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0 CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib bash {project}/scripts/build_htslib.sh"
+          CIBW_BEFORE_ALL_MACOS: "MACOSX_DEPLOYMENT_TARGET=13.0 CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib bash {project}/scripts/build_htslib.sh"
           CIBW_ENVIRONMENT_LINUX: "CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib CHIASM_HTSLIB_STATIC=1"
-          CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0 CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib CHIASM_HTSLIB_STATIC=1"
+          CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=13.0 CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib CHIASM_HTSLIB_STATIC=1"
           CIBW_TEST_COMMAND: >-
             python -c "import importlib.metadata, chiasm; assert chiasm.__version__ == importlib.metadata.version('chiasm');
             sc = chiasm.score_locus(15, 30, 15, 30, 0.001, 200.0, 0.001, 200.0);

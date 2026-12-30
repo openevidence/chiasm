@@ -1,16 +1,16 @@
 # CHIASM
 
-CHIASM is a single, zero-tuning C++20 variant caller that calls SNPs, indels, and structural variants across Illumina, PacBio HiFi, and Oxford Nanopore reads—for one sample, several sequencing platforms combined, or a Mendelian family—without pretrained neural weights or platform flags.
+CHIASM is a single, zero-tuning C++20 variant caller for germline SNPs, indels, structural variants, Mendelian families, and paired tumor-normal somatic variants across Illumina, PacBio HiFi, and Oxford Nanopore reads—without pretrained neural weights or platform flags.
 
 https://github.com/user-attachments/assets/c9483b35-04da-4ba7-bdba-04c5ec875510
 
 ## Install
 
-Prebuilt Linux and macOS wheels statically bundle `htslib`, so no compiler is required on supported platforms:
+Prebuilt wheels (Linux `manylinux_2_28` and macOS 13+, Python 3.10–3.13) statically bundle `htslib`, so no compiler is required on supported platforms:
 
 ```bash
 pip install chiasm
-chiasm call -b sample.bam -f reference.fa -o calls.vcf -t 16
+chiasm call -b sample.bam -f reference.fa -o calls.vcf.gz -t 16
 ```
 
 ## Quick start
@@ -18,24 +18,20 @@ chiasm call -b sample.bam -f reference.fa -o calls.vcf -t 16
 ```python
 import chiasm
 
-# Unified germline small-variant (<50 bp) and structural-variant (>=50 bp) calling
-chiasm.call_variants("wgs.bam", "reference.fa", "calls.vcf", threads=16)
+# Unified germline small-variant (<50 bp) and structural-variant (>=50 bp) calling (.vcf, .vcf.gz + .tbi, or '-' stdout)
+chiasm.call_variants("wgs.bam", "reference.fa", "calls.vcf.gz", threads=16)
 
 # Targeted exomes or capture panels (small variants only)
-chiasm.call_variants("exome.bam", "reference.fa", "small.vcf", threads=16, small_only=True)
+chiasm.call_variants("exome.bam", "reference.fa", "small.vcf.gz", threads=16, small_only=True)
 
-# Combine multiple platforms in one shared haplotype graph (put long reads first for SVs)
-chiasm.call_variants(["hifi.bam", "illumina.bam"], "reference.fa", "joint.vcf", threads=16)
+# Combine multiple sequencing platforms in one shared haplotype graph (automatically selects longest reads for SVs)
+chiasm.call_variants(["hifi.bam", "illumina.bam"], "reference.fa", "joint.vcf.gz", threads=16)
 
-# Joint Mendelian family calling
-chiasm.call_trio_joint(
-    ref_path="reference.fa",
-    proband_bam="child.bam",
-    out_vcf="trio.vcf.gz",
-    maternal_bam="mother.bam",
-    paternal_bam="father.bam",
-    threads=16,
-)
+# Joint Mendelian family calling (CLI: `chiasm trio` or `chiasm family`)
+chiasm.call_trio_joint("reference.fa", "child.bam", "trio.vcf.gz", maternal_bam="mother.bam", paternal_bam="father.bam", threads=16)
+
+# Paired tumor-normal somatic calling with optional zero-dependency .pbx single-cell expression annotation
+chiasm.call_somatic("tumor.bam", "normal.bam", "reference.fa", "somatic.vcf.gz", threads=16, pbx="atlas.pbx", gtf="genes.gtf")
 
 # Bounded-memory streaming alignment (FASTQ / FASTA / uBAM -> sorted, indexed BAM)
 chiasm.align_to_bam("reference.fa", "reads.fq.gz", "sample.bam", sample_name="PROBAND", threads=16)
@@ -43,22 +39,25 @@ chiasm.align_to_bam("reference.fa", "reads.fq.gz", "sample.bam", sample_name="PR
 
 ## Why CHIASM
 
-- **One caller across every major sequencing platform:** Replaces multi-tool pipelines (`Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, `cuteSV`) with one native CPU engine that learns sequencing error rates, repeat slippage, allele balance, and copy number directly from each BAM or CRAM file.
-- **High accuracy on both small and structural variants:** Leads 32 of 33 comparisons across 18 open GIAB benchmarks against the callers above, averaging **0.9858** SNP F1, **0.9564** indel F1, and **0.8254** structural-variant F1 (up to **0.9503** on Nanopore structural variants and **0.9460** on PacBio HiFi).
-- **Native multi-machine and family calling:** Combines reads from distinct sequencing platforms with zero input-order drift, and phases probands with parents under exact Mendelian priors across differing contig headers.
-- **Strict negative-control and symmetry calibration:** Produces zero false calls across pure-reference, depth-gradient, PCR-jackpot, strand/read-end, bimodal paired-end, and structureless controls, and zero changed SNP calls when reversing every read across all 64 Mb of human chromosome 20.
+- **One caller across every major sequencing platform:** Replaces multi-tool pipelines (`Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, `cuteSV`) with one native CPU engine that learns error laws, repeat slippage, allele balance, and copy number directly from each BAM or CRAM file.
+- **High accuracy with lower memory:** Leads all 33 comparisons across 18 open GIAB benchmarks against the callers above while cutting germline peak memory by 10–68% (keeping 15 of 21 GIAB runs and 16 of 22 including MHC under 1 GiB).
+- **Unified multi-machine, family, and somatic calling:** Calls paired tumor-normal somatic variants with zero platform flags (`chiasm somatic`), combines multiple platforms with zero input-order drift, phases trios under exact Mendelian priors, and writes native BGZF `.vcf.gz` with `.tbi` indexes and strict VCF v4.3 `PL`/`GQ` invariants.
+- **Optional single-cell `.pbx` annotation:** Annotates germline or somatic VCFs with per-gene expression from local or remote `.pbx` cell files using `--pbx` and no extra mandatory dependencies.
 
 ## Benchmarks
 
-![CHIASM benchmark accuracy across 18 open GIAB datasets, whole-genome structural variants, older Nanopore reads, multi-machine calling, and family parent-swap controls](figures/fig1_giab_unified_benchmark.png)
+![Accuracy of CHIASM across 18 open GIAB sets, tumor HG008 somatic calls, joint Illumina and HiFi calling, and whole-genome, ONT R9.4.1 and MHC datasets](figures/fig1_giab_unified_benchmark.png)
 
-*Figure 1: Small-variant (A) and structural-variant (B) accuracy across 18 open GIAB datasets against the best tested caller (`Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, `cuteSV`), plus whole-genome Illumina structural variants (C), legacy ONT R9.4.1 reads (D), joint Illumina + HiFi calling (E), and family parent-swap symmetry (F). Full per-dataset scores are shown in the figure.*
+*Figure 1: Small variants (A) and structural variants (B) across 18 open GIAB sets against the best tested caller (`Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, `cuteSV`): all 33 scores lead. Paired tumor-normal somatic calls on HG008-T (C), joint Illumina and HiFi calling (D), and additional whole-genome, ONT R9.4.1, and MHC scores (E).*
 
-| Suite | CHIASM Mean F1 | Best Tested Caller |
+| Suite | CHIASM F1 | Reference / Detail |
 |---|---:|---:|
-| Small-variant SNPs (15 open GIAB sets) | **0.9858** | 0.9762 |
-| Small-variant indels (15 open GIAB sets) | **0.9564** | 0.9294 |
-| Structural variants (3 GIAB chr21 sets) | **0.8254** | 0.6015 |
+| Germline SNPs (15 open GIAB sets) | **0.9859** | 0.9762 (best tested) |
+| Germline indels (15 open GIAB sets) | **0.9569** | 0.9294 (best tested) |
+| Structural variants (3 GIAB chr21 sets) | **0.8254** | 0.6015 (best tested) |
+| Somatic Illumina SNV (HG008-T chr20–22) | **0.9719** | 0.8551 indel |
+| Somatic PacBio HiFi SNV (HG008-T chr20–22) | **0.9402** | 0.6749 indel |
+| Somatic Nanopore SNV (HG008-T chr20–22) | **0.8872** | 0.2165 indel |
 
 Reproduce GIAB accuracy and homopolymer stratifications directly from public NIST URLs in one command using [`benchmarks/reproduce_public.py`](benchmarks/reproduce_public.py):
 
@@ -68,36 +67,37 @@ python3 benchmarks/reproduce_public.py --region chr20:10000000-11000000 --platfo
 
 ## Negative controls and invariance
 
-![CHIASM simulated hard cases, whole-chromosome reverse-complement symmetry, five classes of negative controls, trio controls, and copy-number checks](figures/fig2_paradigm_ablation_and_adversarial.png)
+![Split-half tumor-normal nulls, reverse-complement symmetry, five classes of negative controls, simulated hard cases, trio controls, and copy-number checks](figures/fig2_paradigm_ablation_and_adversarial.png)
 
-*Figure 2: Simulated hard cases including homozygous-skewed contigs, de novo trio mutations, focal four-copy gains, and bimodal paired-end artifacts (A); whole-chromosome reverse-complement invariance across 64 Mb of human chr20 (B); five negative-control classes and determinism checks (C); Mendelian violation rates on related vs unrelated trios (D); and copy-number accuracy on chrX, chrY, chrM, and exomes (E).*
+*Figure 2: Split-half somatic negative controls across three platforms (A), whole-chromosome reverse-complement symmetry on human chr20 (B), germline negative controls and sanitizer checks (C), simulated hard cases (D), somatic quality operating points (E), trio controls (F), and copy-number checks (G).*
 
-CHIASM stays quiet when no true variant is present and gives the same SNP calls when reads are reversed, renamed, shuffled, or recompressed. One known edge case remains in a low-depth pure-reference unit control (1 false call in 500 kb at 5× depth), and Clair3 scores marginally higher on HG004 chr20 HiFi SNPs (0.9990 vs 0.9989) and legacy ONT R9.4.1 SNPs.
+CHIASM stays quiet when no true variant is present and gives zero changed SNP calls when reversing every read across all 64 Mb of human chromosome 20. Across 24 split-half somatic null runs, Illumina and Nanopore emit zero false calls while HiFi emits one false SNV and two false indels. One known germline edge case remains in a low-depth pure-reference unit control (1 false call in 500 kb at 5× depth).
 
 ## How it works
 
-![CHIASM unified architecture, peak memory, CPU time, and wall-clock scaling across 22 datasets](figures/fig3_architecture_and_scaling.png)
+![CHIASM unified haplotype engine, germline peak memory and CPU scaling across 22 runs, wall-clock scaling, tumor and trio memory, and single-cell expression files](figures/fig3_architecture_and_scaling.png)
 
-*Figure 3: End-to-end calling architecture (A), matched 6-thread CPU time and peak memory across 22 runs (B), and run-order-controlled wall-clock scaling (C).*
+*Figure 3: Unified calling architecture for one sample, multiple platforms, a family, or a tumor-normal pair (A); matched 6-thread peak memory and CPU time across 22 runs (B); run-order-controlled wall-clock scaling (C); tumor and trio scaling (D); and single-cell `.pbx` summaries (E).*
 
-For every input file, CHIASM places each contig in a canonical physical orientation, then fits context-specific base and indel error laws, repeat-slippage distributions, allele balance, and within-contig integer copy number directly from the alignments. Small variants (< 50 bp) are called by local haplotype assembly under those learned error laws, while structural variants (≥ 50 bp) are assembled from continuous long-read tracts and paired-end donor bridges and merged cleanly at 50 bp into one deterministic VCF stream.
+For every input file, CHIASM places each contig in a canonical physical orientation, then learns context-specific base and indel error laws, repeat-slippage distributions, allele balance, and within-contig integer copy number directly from the alignments. Small variants (< 50 bp) are called by local haplotype assembly under those learned laws, while structural variants (≥ 50 bp) are assembled from continuous long-read tracts and paired-end donor bridges and merged cleanly at 50 bp into one sorted VCF 4.3 stream.
 
 ## Limitations and trade-offs
 
-- **Benchmark comparator scope:** Figure 1 compares against `Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, and `cuteSV`; it does not include `DeepVariant`, `pbsv`, or `sawfish`. On an unseen benchmark suite against `DeepVariant`, Illumina SNP accuracy is level.
-- **Structural-variant runtime and memory:** On structural variants, CHIASM is 4×–6× slower and uses substantially more RAM than `Sniffles2`, trading runtime and memory for roughly +16 points of SV F1.
-- **Long Nanopore homopolymers and haploid overrides:** ONT R10.4.1 homopolymers of 12 bp or longer remain the primary indel error mode (0.55–0.64 F1), and standalone mitochondrial (`chrM`) or haploid microbial genomes do not yet have a `--ploidy` override.
-- **Multi-machine SV input order and documentation:** In multi-machine `chiasm call`, all files inform small variants while SV assembly scans the first file (put the long-read BAM first); split-read SVs extend up to 50 Mb. An updated manuscript is in preparation; fixed constants live in [`docs/constants.md`](docs/constants.md) and version history in [`CHANGELOG.md`](CHANGELOG.md).
+- **Benchmark comparator scope:** Figure 1 compares against `Clair3`, `GATK HaplotypeCaller`, `bcftools`, `FreeBayes`, `Manta`, `Sniffles2`, and `cuteSV`; it does not include `DeepVariant`, `pbsv`, `sawfish`, or external somatic callers. On an unseen benchmark suite against `DeepVariant`, Illumina SNP accuracy is level.
+- **Runtime and memory trade-offs:** Peak germline memory drops 10–68%, while aggregate 18-set CPU time rises 2.0% (faster on most Illumina sets, slower on most long-read sets). On structural variants, CHIASM is slower and uses more RAM than `Sniffles2`, trading speed and memory for roughly +16 points of SV F1.
+- **Homopolymers, somatic indels, and haploid overrides:** Nanopore homopolymers of 12 bp or longer remain the primary indel error mode (0.55–0.64 germline F1; 0.2165 somatic indel F1), somatic `FILTER=PASS` (`QUAL >= 20`) is a chosen operating point rather than a strictly calibrated 1% FDR cut, and standalone mitochondrial (`chrM`) or haploid microbial genomes do not yet have a `--ploidy` override.
+- **Documentation and constants:** Multi-machine `chiasm call` uses all input BAMs for small variants and automatically selects the longest-read full-contig BAM for SVs (split-read SVs extend up to 50 Mb). An updated manuscript is in preparation; fixed constants are tracked in [`docs/constants.md`](docs/constants.md) and full version history in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Citation
 
 ```bibtex
 @software{tarashansky2026chiasm,
   author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {CHIASM: Zero-Tuning Unified Germline, Structural, and Mendelian Trio Variant Calling},
+  title   = {CHIASM: Unified Zero-Tuning Germline, Family, and Somatic Variant Calling},
+  version = {2.5.0},
   year    = {2026},
-  url     = {https://github.com/openevidence/chiasm},
-  note    = {Corresponding author: OpenEvidence}
+  note    = {Corresponding author: OpenEvidence},
+  url     = {https://github.com/openevidence/chiasm}
 }
 ```
 

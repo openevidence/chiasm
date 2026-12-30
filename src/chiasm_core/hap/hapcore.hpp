@@ -160,6 +160,57 @@ inline std::vector<Tract> find_tracts(const uint8_t* b, int n, const std::vector
 struct Words {
     static constexpr int SIDE = 3, RUN = 3, NF = 1 << (4 * SIDE), NK = 4 * RUN + 16, N = NK * NF;
     std::array<std::vector<float>, 2> rate;  // chance of one unit less, and of one more; empty: not learned
+    // There are 4*RUN*NF different short runs in a calibrated table.
+    // Cache precisely these probabilities, and their scalar log images,
+    // not approximate bins of the learned rates. Both the likelihood and
+    // the local alignment read the same table.
+    static float logarithm(double x){return float(std::log(std::max(x,1e-12)));}
+    struct Run {
+        double lose,stay,bonus;
+        float ll,ls,lb;
+        float less,more;
+    };
+    struct Alternating {
+        double factor,less;
+        int n;
+        double extension(double ge,double before,double at) const {
+            return std::clamp(less / ((n-1)*(1-ge)*before*at),ge,0.9);
+        }
+    };
+    struct Program {
+        double go,ge;
+        std::vector<Run> runs;
+    };
+    std::shared_ptr<const Program> compiled;
+    static Run atom(double go,double ge,int m,float x,float y){
+        const double less=x,more=y,gx=1-ge;
+        const double l=std::sqrt(std::min(0.5,less/(m*gx)));
+        const double t=std::pow(std::max(0.05,1-less-more),1.0/m);
+        const double a=std::max(0.0,more/((m+1)*gx)-go/4);
+        return {l,t,a,logarithm(l),logarithm(t),logarithm(a+go/4),x,y};
+    }
+    void compile(double go,double ge){
+        compiled.reset();
+        if(!known())return;
+        auto table=std::make_shared<Program>();
+        table->go=go;table->ge=ge;
+        table->runs.reserve(4*RUN*NF);
+        for(int k=0;k<4*RUN*NF;++k)
+            table->runs.push_back(atom(go,ge,1+k/(4*NF),rate[0][k],rate[1][k]));
+        compiled=std::move(table);
+    }
+    Run run(int k,int m,double go,double ge) const {
+        const auto x=rate[0][k],y=rate[1][k];
+        if(compiled && compiled->go==go && compiled->ge==ge){
+            const auto& a=compiled->runs[k];
+            if(a.less==x && a.more==y)return a;
+        }
+        return atom(go,ge,m,x,y);
+    }
+    Alternating pair(int k,int n) const {
+        const double less=rate[0][k];
+        return {std::pow(1-std::min(0.95,less),1.0/n),less,n};
+    }
     bool known() const { return !rate[0].empty(); }
     // number of the word of the stretch [s, e), whose unit has u bases, in the sequence b of n bases; -1: a base of it is unknown
     static int at(const uint8_t* b, int n, int s, int e, int u, bool rev) {
@@ -631,36 +682,171 @@ struct Part {
 };
 // The bases of all reads of a stretch lie here in the order in which they were read, and the next stretch takes the same blocks again
 struct Store {
+    static constexpr size_t extent=size_t(1)<<22;
+    // Allocation is separate from initialization. `take` hands out
+    // uninitialized spans of implicit-lifetime values. Their owners write
+    // each live member; unused capacity need not acquire physical pages.
     struct Block {
-        chiasm::storage::Array<uint8_t> buf;
+        struct Return {
+            size_t n=0;
+            void operator()(uint8_t* p) const noexcept {chiasm::storage::Pages<uint8_t>{}.deallocate(p,n);}
+        };
+        std::unique_ptr<uint8_t[], Return> owned;
+        explicit Block(size_t n):owned(chiasm::storage::Pages<uint8_t>{}.allocate(n),Return{n}){}
+        size_t size() const {return owned.get_deleter().n;}
+        uint8_t* data() const {return owned.get();}
     };
     std::vector<Block> v;
     size_t b = 0, at = 0;
     void clear() {
         b = at = 0;
-        if (v.size() > 8) v.resize(8);
-        while (!v.empty() && v.back().buf.size() > ((size_t)1 << 22)) v.pop_back();
+        if (v.size() > 8) v.erase(v.begin()+8,v.end());
+        while (!v.empty() && v.back().size()>extent) v.pop_back();
     }
     void release() { b = at = 0; v.clear(); }
     template <class T>
     Part<T> take(size_t n) {
         const size_t k = (n * sizeof(T) + 15) / 16 * 16;
-        while (b < v.size() && at + k > v[b].buf.size()) {
+        while (b < v.size() && at + k > v[b].size()) {
             ++b;
             at = 0;
         }
         if (b == v.size()) {
-            const size_t m = std::max(k, (size_t)1 << 22);
-            chiasm::storage::Array<uint8_t> a(m);
-            v.push_back({std::move(a)});
+            const size_t m = std::max(k,extent);
+            v.emplace_back(m);
         }
-        T* p = (T*)(v[b].buf.data() + at);
+        T* p = (T*)(v[b].data() + at);
         at += k;
         return {p, (uint32_t)n};
     }
 };
+// Calibration is a snapshot. Later rejection hides a column from
+// sequence likelihoods without changing the error level fitted before
+// that decision. A complete word bitmap is local to the affected read.
+struct HiddenColumns {
+    static constexpr unsigned width=std::numeric_limits<uint64_t>::digits;
+    static bool test(const uint64_t* bits,size_t i){
+        return bits && ((bits[i/width]>>(i%width))&1);
+    }
+};
+// A read whose alphabet fits in one byte needs only one backing
+// column. Otherwise the two planes are literal. Capacity is checked on
+// the input, never inferred from the library type or neighboring reads.
+struct Letters {
+    uint8_t* p = nullptr;
+    uint32_t n = 0;
+    uint8_t mask = 255;
+    uint8_t skip=0;
+    uint64_t* hidden=nullptr;
+    uint8_t raw(size_t i) const {return p[i]&mask;}
+    uint8_t operator[](size_t i) const {return HiddenColumns::test(hidden,i+skip)?4:raw(i);}
+    size_t size() const { return n; }
+    Letters from(int i) const { const size_t j=size_t(i)+skip;
+        return {p+i,n-uint32_t(i),mask,uint8_t(j%HiddenColumns::width),
+                hidden?hidden+j/HiddenColumns::width:nullptr}; }
+};
+struct Qualities {
+    uint8_t* p = nullptr;
+    uint32_t n = 0;
+    uint8_t shift=0,skip=0;
+    uint64_t* hidden=nullptr;
+    uint8_t raw(size_t i) const {return p[i]>>shift;}
+    uint8_t operator[](size_t i) const {return HiddenColumns::test(hidden,i+skip)?0:raw(i);}
+    size_t size() const { return n; }
+    Qualities from(int i) const { const size_t j=size_t(i)+skip;
+        return {p+i,n-uint32_t(i),shift,uint8_t(j%HiddenColumns::width),
+                hidden?hidden+j/HiddenColumns::width:nullptr}; }
+};
+// The context predictor is shared by all reads in one tile. A corrected
+// level is represented by its modular difference from this prediction.
+// No real-valued likelihood or smoothing operation is approximated.
+struct LevelBook {
+    static constexpr int pitch=(94+3)/4;
+    uint8_t level[94];
+    int wb=0,we=0;
+    std::vector<int16_t> fw,rv;
+    std::vector<int> code;
+    uint8_t operator()(int p,int s,int q,bool rev) const {
+        if(code.empty() || s>3 || p<wb || p>=we)return level[q];
+        const int k=(rev?rv:fw)[p-wb];
+        if(k<0)return level[q];
+        int key=1+(k<<2)+(s^(rev?3:0));
+        return uint8_t(std::bit_cast<uint32_t>(code[size_t(key)*pitch+q/4])>>(8*(q%4)));
+    }
+};
+struct LevelChanges {
+    static constexpr size_t width=std::numeric_limits<uint64_t>::digits;
+    static size_t blocks(size_t n){return (n+width-1)/width;}
+    static size_t prefix(size_t w){return w*(sizeof(uint64_t)+sizeof(uint32_t));}
+    static uint8_t get(const uint8_t* buffer,size_t n,unsigned i){
+        if(!buffer)return 0;
+        const size_t w=blocks(n),j=i/width;
+        uint64_t mask;uint32_t start;
+        std::memcpy(&mask,buffer+j*sizeof(mask),sizeof(mask));
+        std::memcpy(&start,buffer+sizeof(mask)*w+j*sizeof(start),sizeof(start));
+        const uint64_t through=~uint64_t{}>>(width-1-i%width);
+        return buffer[prefix(w)+start+std::popcount(mask&through)-1];
+    }
+    std::vector<uint64_t> mask;
+    std::vector<uint32_t> index;
+    std::vector<uint8_t> data;
+    size_t scalar(const uint8_t* initial,const uint8_t* corrected,size_t n){
+        size_t at=0;
+        for(size_t j=0;j<mask.size();++j) {
+            uint64_t m=0;
+            index[j]=uint32_t(at);
+            int last=-1;
+            for(size_t a=j*width,i=a;i<std::min(n,a+width);++i){
+                auto d=uint8_t(corrected[i]-initial[i]);
+                if(d!=last){m|=uint64_t(1)<<(i-a);data[at++]=d;last=d;}
+            }
+            mask[j]=m;
+        }
+        return at;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx512f,avx512bw,avx512vbmi2")))
+    size_t packed(const uint8_t* initial,const uint8_t* corrected,size_t n){
+        size_t at=0;
+        static_assert(width==sizeof(__m512i));
+        for(size_t j=0;j<mask.size();++j){
+            const size_t i=j*width;
+            const uint64_t active=~uint64_t{}>>(width-std::min(n-i,width));
+            const auto d=_mm512_sub_epi8(_mm512_maskz_loadu_epi8(active,corrected+i),_mm512_maskz_loadu_epi8(active,initial+i));
+            const auto previous=_mm512_alignr_epi8(d,_mm512_alignr_epi32(d,d,12),15);
+            const uint64_t m=active&(1|_mm512_cmpneq_epi8_mask(d,previous));
+            index[j]=uint32_t(at);
+            mask[j]=m;
+            _mm512_mask_compressstoreu_epi8(data.data()+at,m,d);
+            at+=std::popcount(m);
+        }
+        return at;
+    }
+#endif
+    bool put(Store& store,Part<uint8_t>& dest,const uint8_t* initial,const uint8_t* corrected,size_t n){
+        const size_t w=blocks(n);
+        mask.resize(w);index.resize(w);data.resize(n);
+        size_t count;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if(__builtin_cpu_supports("avx512vbmi2") && __builtin_cpu_supports("avx512bw"))count=packed(initial,corrected,n);
+        else
+#endif
+            count=scalar(initial,corrected,n);
+        const size_t total=prefix(w)+count;
+        if(total>=n){
+            dest=store.take<uint8_t>(n);
+            std::memcpy(dest.p,corrected,n);
+            return false;
+        }
+        dest=store.take<uint8_t>(total);
+        std::memcpy(dest.p,mask.data(),w*sizeof(uint64_t));
+        std::memcpy(dest.p+w*sizeof(uint64_t),index.data(),w*sizeof(uint32_t));
+        std::memcpy(dest.p+prefix(w),data.data(),count);
+        return true;
+    }
+};
 struct Rd {
-    int32_t pos = 0, end = 0, mpos = -1, tlen = 0;
+    int32_t pos = 0, end = 0;
     // places: how many other places of the reference the read fits as well, if the aligner tells
     uint8_t mapq = 0, rev = 0, first = 1, places = 0;
     uint8_t mc = 0;  // the machine that has read it
@@ -683,11 +869,70 @@ struct Rd {
     }
     float w = 1.f;
     uint64_t fam = 0, nh = 0;
-    // bases, qualities, error levels; fl: empty, or per base bit 0 = the mate reports this position, bit 1 = both mates (both strands) agree
-    Part<uint8_t> s, q, z, fl;
-    double err(int i) const { return err_table()[z[i]]; }
-    bool shadow(int i) const { return !fl.empty() && (fl[i] & 1); }
-    uint8_t strand(int i) const { return !fl.empty() && (fl[i] & 2) ? 2 : rev; }
+    // A paired overlap has separate base and quality planes. Its
+    // base alphabet uses only three bits. Two more record whether the
+    // mate supplies this observation and whether both strands agree.
+    static constexpr uint8_t base_mask = 7, ceded = 8, both = 16;
+    Letters s;
+    Qualities q;
+    Part<uint8_t> z;
+    void unknown(int i) {
+        s.p[i] = (s.p[i] & ~s.mask) | 4;
+    }
+    void expand(Store& memory) {
+        if (!q.shift) return;
+        auto* b=memory.take<uint8_t>(q.n).p;
+        for (size_t i=0;i<q.n;++i) {
+            b[i]=q[i];
+            s.p[i]=s[i];
+        }
+        q={b,q.n};
+        s.mask=base_mask;
+    }
+    const LevelBook* predictor=nullptr;
+    uint8_t level_at(int i,int p) const {
+        if(!predictor)return z[i];
+        return uint8_t((*predictor)(p,s.raw(i),q.raw(i),rev)+LevelChanges::get(z.p,s.n,i));
+    }
+    auto after(int i) const {
+        return std::upper_bound(m.begin(),m.end(),i,[](int q,const Blk& b){return q<b.q+b.len;});
+    }
+    uint8_t level(int i) const {
+        if(!predictor)return z[i];
+        const auto a=after(i);
+        return level_at(i,a!=m.end()&&i>=a->q ? a->r+(i-a->q) : -1);
+    }
+    void decode(int first,int last,uint8_t* out) const {
+        if(!predictor){std::memcpy(out,z.p+first,last-first);return;}
+        auto a=after(first);
+        for(int i=first;i<last;++i){
+            while(a!=m.end()&&a->q+a->len<=i)++a;
+            out[i-first]=level_at(i,a!=m.end()&&i>=a->q ? a->r+(i-a->q) : -1);
+        }
+    }
+    void hide(Store& arena,size_t i){
+        constexpr auto width=HiddenColumns::width;
+        if(!s.hidden){
+            auto bits=arena.take<uint64_t>((size_t(s.n)+width-1)/width);
+            std::fill(bits.begin(),bits.end(),uint64_t(0));
+            s.hidden=q.hidden=bits.p;
+        }
+        s.hidden[i/width]|=uint64_t(1)<<(i%width);
+    }
+    // Only a new calibration epoch reads the edited observations as
+    // its raw input. Retire the old prediction before materialization.
+    void begin_epoch(Store& memory){
+        predictor=nullptr;z={};
+        if(!s.hidden)return;
+        if(q.shift)expand(memory);
+        else for(size_t i=0;i<s.n;++i)if(HiddenColumns::test(s.hidden,i)){
+            unknown(i);q.p[i]=0;
+        }
+        q.hidden=s.hidden=nullptr;
+    }
+    double err(int i) const { return err_table()[level(i)]; }
+    bool shadow(int i) const { return s.mask == base_mask && (s.p[i] & ceded); }
+    uint8_t strand(int i) const { return s.mask == base_mask && (s.p[i] & both) ? 2 : rev; }
     Part<Blk> m;
 };
 // query index aligned at the first matched ref position >= p ; returns ref position in rp
@@ -741,6 +986,134 @@ inline int right_ext(const std::string& ref, int off, const Ev& e) {
         ++k;
     }
     return p;
+}
+// What the sequence y has that x has not, as changes of the reference, where x is the stretch [lo, hi) of the reference with the changes `own`. The fewest
+// changes that turn x into y count; one that touches a gain or a loss of x is written together with it. A base or a length that is again that of the
+// reference is no change. kept: gets those of `own` that stand as they were
+inline std::vector<Ev> renewal(const std::string& ref, int off, int lo, int hi, const std::vector<Ev>& own, const std::vector<uint8_t>& x,
+                               const std::vector<uint8_t>& y, std::vector<Ev>* kept = nullptr) {
+    const int n = (int)x.size(), m = (int)y.size();
+    std::vector<int> at;                     // where the bases of x stand on the reference; -1: gained
+    std::vector<std::array<int, 3>> uneven;  // the bases of x that stand for a gain or a loss, and the number of that
+    std::vector<char> gone(own.size(), 0);   // changes that are written together with a new one
+    int p = lo;
+    for (auto& e : own) {
+        const bool even = (int)e.alt.size() == e.rl;
+        for (; p < e.pos + (even ? e.rl : 0); ++p) at.push_back(p);
+        if (even) continue;
+        uneven.push_back({(int)at.size(), (int)(at.size() + e.alt.size()), (int)(&e - own.data())});
+        at.insert(at.end(), e.alt.size(), -1);
+        p += e.rl;
+    }
+    for (; p < hi; ++p) at.push_back(p);
+    int b = 0, z = 0;
+    while (z < std::min(n, m) && x[n - 1 - z] == y[m - 1 - z]) ++z;
+    while (b < std::min(n, m) - z && x[b] == y[b]) ++b;
+    // the cheapest way between what is left of both; a substitution costs 2, a gap 3 and a tenth for each further base. Gaps come to stand on the left
+    const int I = n - z - b, J = m - z - b;
+    struct Piece {
+        int a, b, c, d;  // bases [a, b) of x become [c, d) of y
+    };
+    std::vector<Piece> way;
+    if (!I || !J || (int64_t)I * J > 4000000) {
+        if (I || J) way.push_back({b, b + I, b, b + J});
+    } else {
+        const float INF = 1e9f, OPEN = 3, MORE = 0.1f, SUB = 2;
+        const int w = J + 1;
+        std::vector<float> D[3];  // the last bases are paired, one of x is lost, one of y is gained
+        for (auto& d : D) d.assign((size_t)(I + 1) * w, INF);
+        D[0][0] = 0;
+        for (int i = 0; i <= I; ++i)
+            for (int j = 0; j <= J; ++j) {
+                const size_t k = (size_t)i * w + j;
+                if (i && j) D[0][k] = std::min({D[0][k - w - 1], D[1][k - w - 1], D[2][k - w - 1]}) + (x[b + i - 1] == y[b + j - 1] ? 0 : SUB);
+                if (i) D[1][k] = std::min(std::min(D[0][k - w], D[2][k - w]) + OPEN, D[1][k - w] + MORE);
+                if (j) D[2][k] = std::min(std::min(D[0][k - 1], D[1][k - 1]) + OPEN, D[2][k - 1] + MORE);
+            }
+        int i = I, j = J, s = 0;
+        for (int t : {1, 2})
+            if (D[t][(size_t)I * w + J] < D[s][(size_t)I * w + J]) s = t;
+        while (i || j) {
+            const size_t k = (size_t)i * w + j;
+            const float d = D[s][k];
+            const Piece now{b + i - (s != 2), b + i, b + j - (s != 1), b + j};
+            if (s || x[b + i - 1] != y[b + j - 1]) {
+                // gaps that touch are one change
+                Piece* last = way.empty() || !s ? nullptr : &way.back();
+                if (last && last->a == now.b && last->c == now.d && (last->b - last->a != 1 || last->d - last->c != 1)) last->a = now.a, last->c = now.c;
+                else way.push_back(now);
+            }
+            const size_t q = s == 0 ? k - w - 1 : s == 1 ? k - w : k - 1;
+            int from = 0;
+            float least = INF;
+            for (int t = 0; t < 3; ++t) {
+                const float c = D[t][q] + (s == 0 ? d - std::min({D[0][q], D[1][q], D[2][q]}) : t == s ? MORE : OPEN);
+                if (c < least - 1e-4f) least = c, from = t;
+            }
+            i -= s != 2;
+            j -= s != 1;
+            s = from;
+        }
+        std::reverse(way.begin(), way.end());
+    }
+    std::vector<Ev> out;
+    for (const Piece& v : way) {
+        int from = v.a, to = v.b;
+        // a substitution stands by itself unless it is one of gained bases
+        const bool meets = v.b - v.a != v.d - v.c || std::any_of(at.begin() + v.a, at.begin() + v.b, [](int q) { return q < 0; });
+        if (meets)
+            for (bool more = true; more;) {
+                more = false;
+                for (auto& g : uneven)
+                    if (g[0] <= to && g[1] >= from && (g[0] < from || g[1] > to)) {
+                        from = std::min(from, g[0]);
+                        to = std::max(to, g[1]);
+                        more = true;
+                    }
+            }
+        bool touches = false;
+        for (auto& g : uneven)
+            if (meets && g[0] <= to && g[1] >= from) gone[g[2]] = 1, touches = true;
+        std::string t;
+        for (int i = from; i < v.a; ++i) t.push_back("ACGT"[x[i] & 3]);
+        for (int j = v.c; j < v.d; ++j) t.push_back("ACGT"[y[j] & 3]);
+        for (int i = v.b; i < to; ++i) t.push_back("ACGT"[x[i] & 3]);
+        int r1 = from ? at[from - 1] + 1 : lo, r2 = to < n ? at[to] : hi;
+        if (!touches && from < to && at[from] >= 0 && at[to - 1] >= 0) r1 = at[from], r2 = at[to - 1] + 1;
+        if (r1 < lo || r2 < r1) continue;
+        for (size_t i = 0; i < own.size(); ++i)
+            if ((int)own[i].alt.size() == own[i].rl && own[i].pos >= r1 && own[i].pos < r2) gone[i] = 1;
+        while (!t.empty() && r2 > r1 && ref[r2 - 1 - off] == t.back()) t.pop_back(), --r2;
+        size_t k = 0;
+        while (k < t.size() && r1 < r2 && ref[r1 - off] == t[k]) ++k, ++r1;
+        t.erase(0, k);
+        if (r1 == r2 && t.empty()) continue;
+        if ((int)t.size() == r2 - r1) {
+            for (size_t i = 0; i < t.size(); ++i)
+                if (ref[r1 + i - off] != t[i]) out.push_back({r1 + (int)i, 1, std::string(1, t[i])});
+            continue;
+        }
+        Ev e{r1, r2 - r1, t};
+        int least = off + 1;  // it does not pass another change
+        for (auto& o : own)
+            if (o.pos + o.rl <= r1) least = std::max(least, o.pos + o.rl);
+        left_norm(ref, off, e, least);
+        out.push_back(std::move(e));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    for (size_t i = 0; i < own.size() && kept; ++i)
+        if (!gone[i]) kept->push_back(own[i]);
+    return out;
+}
+// how much a set of changes costs an aligner
+inline double way_cost(const std::vector<Ev>& v) {
+    double c = 0;
+    for (auto& e : v) {
+        const int l = e.rl, w = (int)e.alt.size(), both = std::min(l, w), gap = std::abs(l - w);
+        c += 2 * both + (gap ? 3 + 0.1 * (gap - 1) : 0);
+    }
+    return c;
 }
 
 // The substitutions that a slip of the machine turns into the change of length e: with one more or one less of the units of a repeat beside it, e is a
@@ -818,7 +1191,6 @@ struct Hap {
 // the costs of gaps along the sequence b with the repeats tr, which are read by a law of their own
 inline void price(const Model& md, const std::vector<uint8_t>& b, const std::vector<Tract>& tr, std::array<Gaps, 2>& G) {
     const int n = (int)b.size();
-    const double gx = 1 - md.ge;
     for (auto& g : G) {
         g.lose.assign(n, std::sqrt(md.go_base));
         g.stay.assign(n, 1 - 2 * md.go_base);
@@ -838,23 +1210,19 @@ inline void price(const Model& md, const std::vector<uint8_t>& b, const std::vec
             const int w = Words::at(b.data(), n, s, e, u, z);
             if (w < 0) continue;
             Gaps& g = G[z];
-            const double less = md.words.rate[0][w], more = md.words.rate[1][w];
-            // one of m bases is lost, or a base is gained at one of m + 1 edges
-            if (u == 1) {
-                const double l = std::sqrt(std::min(0.5, less / (m * gx))), t = std::pow(std::max(0.05, 1 - less - more), 1.0 / m),
-                             a = std::max(0.0, more / ((m + 1) * gx) - md.go_base / 4);
-                for (int i = s; i < e; ++i) {
-                    g.lose[i] = l;
-                    g.stay[i] = t;
-                    g.left[i + 1] = a;
+            if(u==1){
+                const auto one=md.words.run(w,m,md.go_base,md.ge);
+                for(int i=s;i<e;++i){
+                    g.lose[i]=one.lose;
+                    g.stay[i]=one.stay;
+                    g.left[i+1]=one.bonus;
                 }
-                g.right[s] = a;
-            } else {
-                // two neighbouring bases are lost at one of m - 1 places
-                const double t = std::pow(1 - std::min(0.95, less), 1.0 / m);
-                for (int i = s; i < e; ++i) {
-                    g.stay[i] *= t;
-                    if (i > s) g.on[i] = std::clamp(less / ((m - 1) * gx * g.lose[i - 1] * g.lose[i]), md.ge, 0.9);
+                g.right[s]=one.bonus;
+            }else{
+                const auto two=md.words.pair(w,m);
+                for(int i=s;i<e;++i){
+                    g.stay[i]*=two.factor;
+                    if(i>s)g.on[i]=two.extension(md.ge,g.lose[i-1],g.lose[i]);
                 }
             }
         }
@@ -881,17 +1249,6 @@ inline void raw_align(const char* R, int n, const char* A, int m, std::vector<Ev
         raw.push_back({p, 1, std::string(A + p, 1)});
         return;
     }
-    // the same two sequences come up again and again, in every form of a window
-    static thread_local std::unordered_map<std::string, std::vector<Ev>> known;
-    if (known.size() > 20000) known.clear();
-    std::string key(R + p, N);
-    key.push_back(' ');
-    key.append(A + p, M);
-    if (const auto x = known.find(key); x != known.end()) {
-        raw = x->second;
-        for (auto& e : raw) e.pos += p;
-        return;
-    }
     using Score = ::chiasm::paths::EditLaw;
     ::chiasm::paths::Grid<Score> graph(std::string_view(R + p, N), std::string_view(A + p, M));
     const int least = std::min(N, M);
@@ -916,8 +1273,6 @@ inline void raw_align(const char* R, int n, const char* A, int m, std::vector<Ev
     }
     for (auto& e : raw) if (!e.rl) std::reverse(e.alt.begin(), e.alt.end());
     std::reverse(raw.begin(), raw.end());
-    auto& x = known[key] = raw;
-    for (auto& e : x) e.pos -= p;
 }
 inline void norm_events(const std::string& ref, int roff, int rs, std::vector<Ev>& ev) {
     int lo = rs;  // left-normalise without crossing the previous event

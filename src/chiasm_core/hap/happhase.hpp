@@ -4,6 +4,38 @@
 #include "hapsimd.hpp"
 namespace hap {
 
+// Read rows stay on the pages where they were decoded. Only the order
+// vector grows and sorts. In particular, a growth with a million live
+// rows cannot duplicate a million rows' worth of state.
+class ReadRows {
+    Store memory;
+    using Order=chiasm::storage::Array<Rd*>;
+    template<class T> struct Cursor {
+        Order::const_iterator it;
+        T& operator*()const{return **it;}
+        Cursor& operator++(){++it;return *this;}
+        bool operator!=(const Cursor& other)const{return it!=other.it;}
+    };
+public:
+    Order order;
+    size_t size()const{return order.size();}
+    bool empty()const{return order.empty();}
+    Rd& operator[](size_t i){return *order[i];}
+    const Rd& operator[](size_t i)const{return *order[i];}
+    auto begin(){return Cursor<Rd>{order.begin()};}
+    auto end(){return Cursor<Rd>{order.end()};}
+    auto begin()const{return Cursor<const Rd>{order.begin()};}
+    auto end()const{return Cursor<const Rd>{order.end()};}
+    void push_back(Rd row){
+        static_assert(std::is_trivially_destructible_v<Rd>);
+        order.push_back(std::construct_at(memory.take<Rd>(1).p,std::move(row)));
+    }
+    void resize(size_t n){
+        if(size()>n)order.resize(n);
+        while(size()<n)push_back({});
+    }
+    void clear(){order.clear();memory.release();}
+};
 struct ChunkData {
     // len: length of the contig; [beg, end): the part to call; [wb, we): the part that is loaded
     int tid, len = 0;
@@ -12,7 +44,7 @@ struct ChunkData {
     std::string ref;
     std::vector<uint8_t> rb;
     Store store;
-    std::vector<Rd> rd;
+    ReadRows rd;
     std::vector<Tract> tr;
     std::vector<int> tr_of;   // tr_of[pos] = index of the longest tract covering pos or -1
     std::vector<int> maxend;  // running maximum of read ends (reads sorted by start)
@@ -107,7 +139,7 @@ struct ChunkData {
     }
     std::vector<int> covering(int a, int b) const {
         std::vector<int> v;
-        int hi = std::upper_bound(rd.begin(), rd.end(), b + 1000, [](int x, const Rd& r) { return x < r.pos; }) - rd.begin();
+        int hi = std::upper_bound(rd.order.begin(), rd.order.end(), b + 1000, [](int x, const Rd* r) { return x < r->pos; }) - rd.order.begin();
         for (int i = hi - 1; i >= 0; --i) {
             if (maxend[i] < a) break;
             if (rd[i].from() < b && rd[i].to() > a) v.push_back(i);
@@ -378,6 +410,7 @@ struct TO {
     double p, w;
     int ri;
     float me;
+    double by = 0.5;  // chance that the read comes from the first copy of the neighbourhood, by the changes beside the place
 };                                              // cens: the read ends inside the tract, so d is only a lower bound
 static constexpr int TG = 24, TS = 2 * TG + 1;  // genotype shifts -TG..TG
 // length of the repeat as the read itself shows it, starting from the aligned base next to the tract on one side: number of read bases that continue
@@ -421,7 +454,9 @@ inline int run_from(const ChunkData& C, const Rd& r, const Tract& T, int q, bool
 inline void tract_obs(const ChunkData& C, const Model& md, const Phaser* ph, const Tract& T, const std::vector<int>& cover, std::vector<TO>& o) {
     o.clear();
     const int gs = T.s + C.wb, ge = T.e + C.wb, L = T.e - T.s, b0 = ph ? ph->block_at(gs, ge) : -1;
-    std::map<int, int> fs;
+    // A previous site's index is valid only when this exact fragment
+    // already owns that slot in the current, growing prefix.
+    static thread_local std::vector<int> slot;
     const int F = 5;
     for (int i : cover) {
         const Rd& r = C.rd[i];
@@ -483,18 +518,20 @@ inline void tract_obs(const ChunkData& C, const Model& md, const Phaser* ph, con
         t.qb = md.qbin(t.me);
         t.cls = slip_class(T.u, unit_code(C.rb.data(), T), r.rev);
         t.st = r.rev;
-        t.p = ph ? ph->p(r.frag, b0, gs - 2, ge + 2) : 0.5;
+        t.p = t.by = ph ? ph->p(r.frag, b0, gs - 2, ge + 2) : 0.5;
         t.w = std::min<double>(r.w, 1 - md.eps_map);
         t.ri = i;
         // both mates see the repeat: one molecule, one observation, from the mate that shows its full length, then the one with the better qualities
         if (r.paired) {
-            auto x = fs.emplace(r.frag, (int)o.size());
-            if (!x.second) {
-                TO& y = o[x.first->second];
+            if (slot.size() < size_t(C.nfrag)) slot.resize(C.nfrag, -1);
+            int& prior = slot[r.frag];
+            if (prior >= 0 && prior < (int)o.size() && C.rd[o[prior].ri].frag == r.frag) {
+                TO& y = o[prior];
                 auto key = [&](const TO& z) { return std::make_tuple((int)z.cens, z.cens ? -z.d : 0, z.me + 1 - C.rd[z.ri].w, C.rd[z.ri].nh); };
                 if (key(t) < key(y)) y = t;
                 continue;
             }
+            prior = (int)o.size();
         }
         o.push_back(t);
     }
@@ -795,6 +832,18 @@ struct Others {
     std::vector<double> like, post;
     double own = 1;
 };
+struct TractWorkspace {
+    std::vector<const double*> lk;
+    std::vector<double> fields,raw,LS,ph_,wt,laws,from,C,got;
+    std::vector<int> kind,first,order,alike;
+    std::vector<Heap> heaps;
+    static inline const double FEW_[8]={0.01,0.02,0.04,0.08,0.16,0.32,0.64,0},HALF[1]={0.5};
+    Drawn even{HALF,1},little{FEW_,8},jeff{jeffreys().data(),8};
+};
+inline auto& tract_workspace(){
+    static thread_local std::unique_ptr<TractWorkspace> owner;
+    return owner;
+}
 // cm: expected site effect on each strand from the flanking bases; br: lengths of the branches A, B and common, in substitutions per base; yz: summed
 // standardized residuals and counts per strand; also: further changes to consider, which other machines show; told: see there
 inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& o, int u, int base, int cp, int ploidy, const double* cm,
@@ -837,9 +886,9 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     }
     // The reads of either strand, first those in heaps (see Heap), by what they show, then those that end in the repeat or may belong elsewhere. lk:
     // chance of what a read shows, given the change of its copy and the effect of the site; reads that show the same are of one kind
-    static thread_local std::vector<double> lk, raw, LS, ph_, wt, laws, from;
-    static thread_local std::vector<int> kind, first, order, alike;
-    static thread_local std::vector<Heap> heaps;
+    auto& workspace=tract_workspace();
+    if(!workspace)workspace=std::make_unique<TractWorkspace>();
+    auto& [lk,fields,raw,LS,ph_,wt,laws,from,C,got,kind,first,order,alike,heaps,even,little,jeff]=*workspace;
     const size_t step = (size_t)nc * Q;
     const double tau = md.alike[pc][cp] / (1 - md.alike[pc][cp]);
     order.clear();
@@ -858,7 +907,6 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             return heaped(a) != heaped(b) ? heaped(a) : heaped(a) && std::tie(x.d, x.qb, x.cls, x.w, x.p) < std::tie(y.d, y.qb, y.cls, y.w, y.p);
         });
     }
-    lk.resize(n * step);
     raw.clear();
     ph_.clear();
     wt.clear();
@@ -875,15 +923,36 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             raw.resize((k + 1) * step);
             for (int c = 0; c < nc; ++c) kerns(md, x.cls, cp + can[c] - TG, x.qb, x.d - (can[c] - TG), x.cens, ve[x.st], Q, &raw[k * step + c * Q]);
         }
-        double* t = &lk[kind.size() * step];
-        const double* s = &raw[k * step];
-        const double b = (1 - x.w) * 0.05;
-        for (size_t i = 0; i < step; ++i) t[i] = s[i] * x.w + b;
-        kind.push_back(x.cens ? -1 : (int)k);
+        kind.push_back((int)k);
         ph_.push_back(x.p);
         wt.push_back(x.w);
         phased |= std::fabs(x.p - 0.5) > 1e-6;
     }
+    // The conditional law depends on the observation and its mapping
+    // weight. Different phases still use exactly the same row. Keep each
+    // repeated row once; keep *all* reads in the original reduction order.
+    auto fresh = [&](int i) {
+        return i == 0 || kind[i] != kind[i-1] ||
+               std::bit_cast<uint64_t>(wt[i]) != std::bit_cast<uint64_t>(wt[i-1]);
+    };
+    size_t distinct=0;
+    for(int i=0;i<n;++i)distinct+=fresh(i);
+    fields.resize(distinct*step);
+    lk.resize(n);
+    size_t offset=0;
+    for(int i=0;i<n;++i){
+        if(!fresh(i)){
+            lk[i]=lk[i-1];
+            continue;
+        }
+        double* t=fields.data()+offset;
+        const double* s=raw.data()+size_t(kind[i])*step;
+        const double b=(1-wt[i])*0.05;
+        for(size_t k=0;k<step;++k)t[k]=s[k]*wt[i]+b;
+        lk[i]=t;
+        offset+=step;
+    }
+    for(int i=0;i<n;++i)if(o[order[i]].cens)kind[i]=-1;
     // the heaps, and how many of their reads come from the first copy, by all that can be known of it
     heaps.clear();
     int nh[2] = {0, 0};
@@ -892,7 +961,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         double g = 0;
         for (int t = 0; t < nu[z]; ++t) g += std::log1p(t * tau);
         for (const int end = r + nu[z]; r < end; ++nh[z]) {
-            Heap h{o[order[r]].d, 0, nullptr, &lk[r * step], &ph_[r], nullptr, {}, 1};
+            Heap h{o[order[r]].d, 0, nullptr, lk.data() + r, &ph_[r], nullptr, {}, 1};
             while (r < end && o[order[r]].d == h.d) ++h.n, ++r;
             h.one = std::exp(-g / nu[z]);
             heaps.push_back(h);
@@ -907,8 +976,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     for (auto& h : heaps) rows += h.n + 1;
     laws.assign(heaps.size() * step, 0.0);
     from.resize(rows);
-    static const double FEW_[8] = {0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 0}, HALF[1] = {0.5};
-    static thread_local Drawn even(HALF, 1), little(FEW_, 8), jeff(jeffreys().data(), 8);
+    const auto& FEW_=TractWorkspace::FEW_;
     for (auto* x : {&even, &little, &jeff}) x->tidy();
     {
         double* f = from.data();
@@ -916,7 +984,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             Heap& h = heaps[i];
             double *l = &laws[i * step], top = 0;
             for (int r = 0; r < h.n; ++r)
-                for (size_t k = 0; k < step; ++k) l[k] += h.lk[r * step + k];
+                for (size_t k = 0; k < step; ++k) l[k] += h.lk[r][k];
             for (size_t k = 0; k < step; ++k) top = std::max(top, l[k] /= h.n);
             h.law = l;
             const int all = nu[(int)i >= nh[0]];
@@ -946,15 +1014,15 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                 static thread_local std::vector<double> x, y;
                 x.resize(k);
                 y.resize(k);
-                for (int l = 0; l < k; ++l) x[l] = lk[(r + l) * step + i * Q + qc], y[l] = lk[(r + l) * step + j * Q + qc];
+                for (int l = 0; l < k; ++l) x[l] = lk[r+l][i * Q + qc], y[l] = lk[r+l][j * Q + qc];
                 t[0] = K.blend(x.data(), y.data(), k, share, m);
-            } else if (how == PHASED) K.product(lk.data() + r * step + i * Q, lk.data() + r * step + j * Q, step, ph_.data() + r, k, R, m, nullptr, t);
+            } else if (how == PHASED) K.product(lk.data()+r, i * Q, j * Q, ph_.data() + r, k, R, m, nullptr, t);
             else {
                 static const std::vector<double> half(4096, 0.5);
                 std::fill_n(m, R, 1.0);
                 for (int l = 0; l < k; l += 4096) {
                     double y[LQ], v[2];
-                    K.product(lk.data() + (r + l) * step + i * Q, lk.data() + (r + l) * step + j * Q, step, half.data(), std::min(4096, k - l), R, y, nullptr, v);
+                    K.product(lk.data()+r+l, i * Q, j * Q, half.data(), std::min(4096, k - l), R, y, nullptr, v);
                     t[0] += v[0];
                     for (int q = 0; q < R; ++q) m[q] *= y[q];
                 }
@@ -967,7 +1035,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         const int by = can[j] - can[i];
         if(bound)return t[0]+K.bound(h,nh[z],i,j,by,tau,Q,how,share,qc,m);
         double extra=0;
-        const double s=K.urn(h,nh[z],i,j,by,tau,Q,step,how,share,qc,m,aux,&extra);
+        const double s=K.urn(h,nh[z],i,j,by,tau,Q,how,share,qc,m,aux,&extra);
         if(aux)*scale=even[0]+extra;
         return t[0]+s;
     };
@@ -1160,7 +1228,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     if (!acc) return R;
     // ---- to learn: what this repeat says about slips, site effects and changes. Reads that slip alike tell about the law of the slips once for every
     // time that one of them drew anew from it: of N reads, the i-th one did with chance p / (p + i tau)
-    static thread_local std::vector<double> C, got;
+
     int low = 0, high = 0;
     for (auto& r : o)
         if (!r.cens) low = std::min(low, r.d), high = std::max(high, r.d);
@@ -1265,7 +1333,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                     }
                 if (first.empty()) continue;  // this machine has not read the place
                 C.assign(first.size() * 2 * Q, 0.0);
-                K.share(&lk[i * Q], &lk[j * Q], step, ph_.data(), wt.data(), kind.data(), n, Q, C.data());
+                K.share(lk.data(), i * Q, j * Q, ph_.data(), wt.data(), kind.data(), n, Q, C.data());
                 // reads by strand, by what they show and by copy
                 got.assign((size_t)2 * span * 2 * Q, 0.0);
                 auto of = [&](int st, int d, int h) { return &got[(((size_t)st * span + d - low) * 2 + h) * Q]; };
@@ -1402,6 +1470,7 @@ struct TLoc {
     std::array<uint8_t, 24> cx{};
     std::array<double, 4> yz{};
     uint8_t mq = 6;  // class of the mapping quality of the reads
+    double lost = 1;  // chance that the phase of the neighbourhood does not hold here
 };
 inline TR score_loc(const Model& md, const GPrior& gp, const TLoc& L, int ploidy, EMAcc* acc = nullptr, double* yz = nullptr,
                     const std::array<bool, TS>* also = nullptr, const Others* others = nullptr) {
@@ -1551,7 +1620,9 @@ inline void learn_site_law(const SitePairs& n, const SiteLaw& L0, SiteLaw& L) {
 inline void fit_context(const std::vector<TLoc>& L, Model& md) {
     constexpr int F = Model::NK * Model::CF;
     const auto dot = loops().dot;
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
+#endif
     for (int s = 0; s < 4; ++s) {
         std::vector<double> M((size_t)F * F, 0.0), v(F, 0.0);
         std::map<int, std::array<double, 2>> g;
@@ -1727,7 +1798,9 @@ inline double odds_rows(const EMAcc& A, Model& md) {
         for (int i = 0; i < NEF; ++i) x[i] = std::exp((i - NEF / 2) * EFW);
         return x;
     }();
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
+#endif
     for (int s = 0; s < NCL; ++s) {
         std::vector<std::array<std::array<double, NEF>, KC>> W(NQB + 1);
         std::vector<std::array<Curve, NQB + 1>> X(KR - 1), th(KR - 1);
@@ -1960,7 +2033,7 @@ inline int pace(int cls) { return cls == 1 || cls == 2 ? 2 : unit_of(cls); }
 // Share of the reads that slip at the start: the usual one, or what the reads of a typical repeat show if that is more, or, for a quiet start, less
 inline double start(const Model& md, int s, int c, bool quiet) {
     const double o = usual_slips(md, s, c);
-    return std::clamp(o / (1 + o), md.scatter[s][c].least, quiet ? md.scatter[s][c].most : 1.0);
+    return std::clamp(o / (1 + o), md.scatter[s][c].least, quiet ? std::max(md.scatter[s][c].least, md.scatter[s][c].most) : 1.0);
 }
 // A machine that shows long repeats too short makes nearly all of them seem to have changed. Learning that starts from a machine without a bias would
 // never leave this reading. But the bias is the same at all places, a function of the true number of copies alone, while changes differ from place to
@@ -2006,7 +2079,9 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp, b
     typedef std::array<std::array<double, NP>, NB> Score;
     std::vector<std::vector<Score>> G(NCL, std::vector<Score>(KC));
     const double r = 0.3;
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) collapse(2)
+#endif
     for (int s = 0; s < NCL; ++s)
         for (int c = 1; c < KC; ++c) {
             // where few are that long, those nearest in length stand in
@@ -2019,7 +2094,11 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp, b
                             if (z >= 1 && z < KC) f[i].insert(f[i].end(), own[s][z][i].begin(), own[s][z][i].end());
             }
             md.scatter[s][c] = {};
-            if (!f[0].empty()) md.scatter[s][c] = {std::min(weighted_median(f[0]), 0.9), std::min(weighted_median(f[1]), 0.9)};
+            if (!f[0].empty()) {
+                const double lo = std::min(weighted_median(f[0]), 0.9);
+                const double hi = std::max(lo, std::min(weighted_median(f[1]), 0.9));
+                md.scatter[s][c] = {lo, hi};
+            }
             const Seen& y = at[s][c];
             for (auto& x : G[s][c]) x.fill(0);
             if (!(y.w > 0)) continue;

@@ -587,8 +587,9 @@ inline std::vector<LocalCluster> collect_support(
     return calls;
 }
 
-inline std::vector<SvCall> score_support(
-    const std::vector<LocalCluster>& support,
+// One cluster has no dependency on the others until deduplication.
+// Its only possible delayed input is a whole-contig depth integral.
+inline void score_cluster(std::vector<SvCall>& calls,const LocalCluster& cluster,
     const std::string& chrom_ref,
     int64_t chunk_beg,
     int64_t chrom_len,
@@ -598,8 +599,6 @@ inline std::vector<SvCall> score_support(
     int chrom_ploidy = 2,
     const std::string& chrom_name = ""
 ) {
-    std::vector<SvCall> calls;
-    auto emit = [&](const LocalCluster& cluster) {
         const auto& [type, forced_phase, pos0, end0, best_ps, dp_loc, abs_len, bp_s0, bp_s1, n_bp_sig, n_pe_sig,
                      h0_sup, h1_sup, s0_sup, s1_sup, sup, sum_mq, w_mq_sum, local_depth, iseqs, integral, d] = cluster;
         int n_eff = std::max(sup, dp_loc);
@@ -758,10 +757,9 @@ inline std::vector<SvCall> score_support(
             vc.alt_allele = std::string("<") + svtype_str(type) + ">";
         }
         calls.push_back(std::move(vc));
-    };
+}
 
-    for (const auto& cluster : support) emit(cluster);
-
+inline std::vector<SvCall> merge_support(std::vector<SvCall> calls){
     std::sort(calls.begin(), calls.end(), [](const SvCall& a, const SvCall& b) {
         if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
         return a.log_bf_net > b.log_bf_net;
@@ -792,6 +790,24 @@ inline std::vector<SvCall> score_support(
         if (!dup) dedup.push_back(std::move(c));
     }
     return dedup;
+}
+
+inline std::vector<SvCall> score_support(
+    const std::vector<LocalCluster>& support,
+    const std::string& chrom_ref,
+    int64_t chunk_beg,
+    int64_t chrom_len,
+    const ChannelModel& cm,
+    bool enable_flow_kirchhoff,
+    bool enable_cavity_split,
+    int chrom_ploidy = 2,
+    const std::string& chrom_name = ""
+) {
+    std::vector<SvCall> calls;
+    for(const auto& x:support)
+        score_cluster(calls,x,chrom_ref,chunk_beg,chrom_len,cm,enable_flow_kirchhoff,
+                      enable_cavity_split,chrom_ploidy,chrom_name);
+    return merge_support(std::move(calls));
 }
 
 } // namespace chiasm

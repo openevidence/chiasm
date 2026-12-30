@@ -60,7 +60,9 @@ protected:
 #endif
     static inline void step(const Row& z,const Row& o,const char* x,const char* y,
                             int lo,int hi,bool sw,Byte* trace){
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for(int j=lo;j<=hi;++j){
             const I up=z[V][j],left=z[U][j-1];
             const I e=I(z[P][j]+up),g=I(z[R][j-1]+left);

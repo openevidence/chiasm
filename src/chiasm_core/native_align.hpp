@@ -477,7 +477,9 @@ struct MinimizerIndex {
         if (refs.empty()) throw std::runtime_error("Reference FASTA is empty: " + ref_fasta);
 
         std::vector<std::vector<std::pair<uint64_t, uint64_t>>> per_ref(refs.size());
+#ifdef _OPENMP
         #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1)
+#endif
         for (size_t tid = 0; tid < refs.size(); ++tid) {
             std::vector<Minimizer> mms;
             extract_minimizers(refs[tid].seq, mms);
@@ -499,7 +501,9 @@ struct MinimizerIndex {
         std::array<std::vector<uint32_t>, N_PART> p_cnts;
         std::array<std::vector<uint64_t>, N_PART> p_locs;
 
+#ifdef _OPENMP
         #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1)
+#endif
         for (uint32_t p = 0; p < N_PART; ++p) {
             auto& vec = parts[p];
             std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
@@ -1533,7 +1537,9 @@ inline AlignStats native_align_to_bam(
         std::exception_ptr worker_exc = nullptr;
         std::atomic<bool> worker_failed{false};
 
+#ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
+#endif
         for (size_t qi = 0; qi < queries.size(); ++qi) {
             if (worker_failed.load(std::memory_order_relaxed)) continue;
             try {
@@ -1605,7 +1611,9 @@ inline AlignStats native_align_to_bam(
                     }
                 }
             } catch (...) {
+#ifdef _OPENMP
                 #pragma omp critical
+#endif
                 {
                     if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
                 }

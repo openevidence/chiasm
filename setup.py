@@ -69,7 +69,7 @@ else:
 
 if sys.platform.startswith("linux"):
     extra_compile_args.append("-fopenmp")
-    extra_link_args.append("-fopenmp")
+    extra_link_args.extend(["-fopenmp", "-Wl,-s"])
     if not (static_hts and os.path.exists(libhts_a)):
         for ld in lib_dirs:
             extra_link_args.append(f"-Wl,-rpath,{ld}")

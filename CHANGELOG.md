@@ -1,5 +1,22 @@
 # Changelog
 
+## v2.5.0 - 2026-12-29
+
+### Highlights
+- **Lower-memory streaming engine (`haprank.hpp`, `haplay.hpp`, `hapwork.hpp`, `sv_tract.hpp`, `caller.hpp`):** Cut germline peak RSS by **10–68%** across all 21 paired GIAB/WGS benchmarks (`15 / 21` GIAB runs and `16 / 22` including MHC under `1 GiB`; highest peak `1,394 MB` on HG004 chr21 ONT; `hg002_cmrg_hifi_revio48x` `1,096 -> 414 MB`, `43-GB hg002_wgs.bam -r chr21` `1,962 -> 924 MB`, `CMRG [Ill, HiFi]` `738 MB`).
+- **33 / 33 Open GIAB sweep reclaimed:** Scoped `happost.hpp` paralog `lnn_ref` penalty to copy-number gains (`cn >= 3`), reducing `hg004_chr20_hifi_revio36x` SNP FPs from `93 -> 42` (`0.9989 -> 0.9993`), while lifting `CMRG HiFi` INDEL `0.9882 -> 0.9920` (`+0.38 pp`) and `CMRG ONT` INDEL `0.8802 -> 0.8824` (`+0.21 pp`).
+- **Unified 3-platform somatic variant calling (`somatic.hpp`, `hapkin.hpp`):** Added `chiasm somatic` CLI and `chiasm.call_somatic()` Python API with zero platform flags and default `FILTER=PASS` at `QUAL >= 20` (`HG008-T chr20–22`: Illumina `0.9719` SNV / `0.8551` INDEL at `5.26 GiB`, PacBio HiFi `0.9402` / `0.6749`, ONT `0.8872` / `0.2165`; `0/8` Illumina and `0/8` ONT split-half null FPs; `1` SNV / `2` INDEL on 8 HiFi splits).
+- **Zero-dependency single-cell `.pbx` expression annotation (`python/chiasm/_pbx.py`):** Added `chiasm.read_pbx`, `chiasm.summarize_pbx_expression`, `chiasm.annotate_vcf_expression`, and `--pbx` / `--gtf` / `--expressed-only` CLI flags with CRC-32 and hostile-dimension validation and zero new mandatory dependencies.
+- **VCF v4.3, I/O, numerical & packaging hardening:**
+  - Native `htslib` BGZF `.vcf.gz` + `.tbi` creation, fail-fast output validation before Pass 0, and `-o -` stdout streaming across `call`, `small`, `sv`, `somatic`, and `trio`/`family`.
+  - Strict VCF v4.3 `PL[GT] == 0` and `GQ <= floor(QUAL)` invariants (`0` violations across `> 550,000` real GIAB and trio records, preserving full SV `GQ`s), `##FILTER` headers in `trio_joint.hpp`, removed dead `MOSAIC` from `VCLASS`, and whitespace validation on sample names.
+  - Enforced `md.scatter[s][c].least <= md.scatter[s][c].most` in `happhase.hpp:2036,2097`, eliminating C++20 `std::clamp` UB on regional ONT slices (`7 / 7` real-BAM `ASan+UBSan+-D_GLIBCXX_ASSERTIONS` runs PASS, including 1-Mb real HG008 ONT germline and somatic).
+  - Source-scoped `Frame::Source::Readers` pool in `aligned.hpp` (`6,036 -> 0` stale mate-span errors on same-path BAM/CRAM replacement), automatic multi-BAM contig superset promotion + longest-read primary SV BAM selection (`0 / 52,399` `[Ill, HiFi] == [HiFi, Ill]` diffs across both small variants and SVs), `chiasm family` CLI alias, `requires-python = ">=3.10"`, macOS 13+ wheels, and stripped Linux wheel binaries (`26.8 -> 2.7 MB`).
+
+### Trade-offs
+- **CPU time:** Aggregate 18-set CPU time rises 2.0% (`10,037 -> 10,237` s): faster by 5–26% on 8 of 9 Illumina sets, slower by 21% on `hg004_chr20_illumina_10x` and by 9–45% on 6 of 9 long-read sets; MHC takes 47% more CPU.
+- **Accuracy:** MHC SNP `0.9791 -> 0.9768` and INDEL `0.9772 -> 0.9745`; one call each among synthetic four-copy homozygous SNPs `20/20 -> 19/20` and INDELs `19/19 -> 18/19`; `18 / 99,845` full-`chr22` trio parent-swap phase-normalized diffs (quality rounding only, `0` GT/allele/inheritance changes; v2.4.0: `1 / 100,962`).
+
 ## v2.4.0 - 2026-12-28
 
 ### Added

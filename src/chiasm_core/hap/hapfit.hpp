@@ -78,6 +78,7 @@ class Fitter {
     Side side[2];
     Turn turn[2];
     std::vector<double> ws, we, quarter, S;
+    std::vector<uint8_t> calibrated;
     int n = 0;
     bool rev = false;
     std::vector<std::vector<double>> store, spare;
@@ -485,7 +486,13 @@ class Fitter {
     }
     // L: one number for each of the haplotypes. rs: start of the region; extra: how far a loose end may stray from its diagonal
     void fit(const Rd& rd, const Slice& sl, int rs, int extra, double* L) {
-        const uint8_t *s = rd.s.data() + sl.qs, *q = rd.q.data() + sl.qs, *z = rd.z.data() + sl.qs;
+        const auto s=rd.s.from(sl.qs);
+        const auto q=rd.q.from(sl.qs);
+        const uint8_t* z=nullptr;
+        if(rd.predictor){
+            calibrated.resize(sl.qe-sl.qs);rd.decode(sl.qs,sl.qe,calibrated.data());
+            z=calibrated.data();
+        }else z=rd.z.p+sl.qs;
         const auto& ER = err_table();
         n = sl.qe - sl.qs;
         rev = rd.rev;

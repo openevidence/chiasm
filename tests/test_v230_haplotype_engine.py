@@ -384,11 +384,13 @@ static int run_edge_case(bool left_edge, bool with_probe) {
             for (int p = del_pos + del_len; p < r1; ++p) { sq.push_back(C.rb[p]); qq.push_back(30); }
             blks.push_back({del_pos + del_len, q1, r1 - (del_pos + del_len)});
         }
-        r.s = C.store.take<uint8_t>(sq.size());
-        r.q = C.store.take<uint8_t>(qq.size());
+        auto sq_buf = C.store.take<uint8_t>(sq.size());
+        r.s = {sq_buf.data(), (uint32_t)sq_buf.size()};
+        auto qq_buf = C.store.take<uint8_t>(qq.size());
+        r.q = {qq_buf.data(), (uint32_t)qq_buf.size()};
         r.m = C.store.take<hap::Blk>(blks.size());
-        std::copy(sq.begin(), sq.end(), r.s.data());
-        std::copy(qq.begin(), qq.end(), r.q.data());
+        std::copy(sq.begin(), sq.end(), sq_buf.data());
+        std::copy(qq.begin(), qq.end(), qq_buf.data());
         std::copy(blks.begin(), blks.end(), r.m.data());
         r.pos = r0; r.end = r1; r.qb = 0; r.qe = (int)sq.size();
     }
@@ -709,3 +711,71 @@ int main() {
     print(lines)
     assert len(lines) == 17
     assert all(learned == asked for _, learned, asked in lines)
+
+
+def test_replacing_the_input_between_mate_queries(tmp_path):
+    """Without the MC tag, the mate's end has to be read from this file,
+    even if an earlier call saw the same name and a different mate."""
+    core = pathlib.Path(__file__).resolve().parents[1] / "src" / "chiasm_core"
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not core.exists() or not cxx:
+        pytest.skip("native sources or compiler not installed")
+    include = next((pathlib.Path(p) for p in (
+        os.environ.get("CHIASM_HTSLIB_DIR"), os.environ.get("CONDA_PREFIX"),
+        sys.prefix, "/usr", "/usr/local",
+    ) if p and (pathlib.Path(p) / "include" / "htslib" / "sam.h").exists()), None)
+    if include is None:
+        pytest.skip("htslib headers not installed")
+    code = tmp_path / "replace.cpp"
+    code.write_text(r"""
+#include <filesystem>
+#include <iostream>
+#include "aligned.hpp"
+
+int main(int argc, char** argv) {
+    const std::string path = argv[1], index = argv[2];
+    for (int i = 3; i < argc; ++i) {
+        std::filesystem::rename(argv[i], path);
+        std::filesystem::rename(argv[i] + index, path + index);
+        auto input = std::make_shared<hap::Frame::Source>();
+        input->bam = path;
+        input->ref = "ref.fa";
+        hap::Files file;
+        file.open(path, input->ref);
+        chiasm::ReadRange reads(file.idx, 0, 0, 1200, hap::Frame{1200, true, input});
+        auto* b = bam_init1();
+        while (reads.next(file.fp, b) >= 0) {
+            if (bam_aux_get(b, "MC")) return 1;
+            if (b->core.flag & BAM_FREAD1) std::cout << b->core.mpos << '\n';
+        }
+        bam_destroy1(b);
+    }
+}
+""")
+    exe = tmp_path / "replace"
+    subprocess.run([cxx, "-std=c++20", f"-I{core}", f"-I{include}/include",
+                    f"-L{include}/lib", f"-Wl,-rpath,{include}/lib", str(code),
+                    "-o", str(exe), "-lhts"], check=True)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">s\n" + "A" * 1200 + "\n")
+    pysam.faidx(str(ref))
+    for fmt, mode, suffix in (("bam", "wb", ".bai"), ("cram", "wc", ".crai")):
+        paths = []
+        for length in (50, 80, 0):
+            path = tmp_path / f"mate-{length}.{fmt}"
+            paths.append(path)
+            with pysam.AlignmentFile(str(path), mode, reference_names=["s"],
+                                     reference_lengths=[1200], reference_filename=str(ref)) as f:
+                for flag, pos, mate, n in ((65, 100, 300, 50), (129, 300, 100, length)):
+                    if not n:
+                        continue
+                    r = pysam.AlignedSegment(f.header)
+                    r.query_name, r.flag, r.mapping_quality = "pair", flag, 60
+                    r.reference_id = r.next_reference_id = 0
+                    r.reference_start, r.next_reference_start = pos, mate
+                    r.query_sequence, r.cigarstring = "A" * n, f"{n}M"
+                    r.query_qualities = [40] * n
+                    f.write(r)
+            pysam.index(str(path))
+        result = subprocess.check_output([exe, f"input.{fmt}", suffix, *paths], cwd=tmp_path, text=True)
+        assert list(map(int, result.split())) == [1200 - 300 - 50, 1200 - 300 - 80, -1]

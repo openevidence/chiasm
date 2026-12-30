@@ -5,7 +5,7 @@ import argparse
 import json
 import sys
 
-from . import __version__, calibrate_channel, call_sv, call_trio_joint, call_variants, cuda_available
+from . import __version__, calibrate_channel, call_somatic, call_sv, call_trio_joint, call_variants, cuda_available
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     p_call.add_argument("-t", "--threads", type=int, default=4, help="OpenMP worker threads.")
     p_call.add_argument("--paradigm", default="unified", choices=["unified", "mdl", "flow", "cavity"],
                         help="Inference engine mode (default: unified).")
+    p_call.add_argument("--pbx", default=None, help="Optional single-cell .pbx file or URL to annotate variants with expression.")
+    p_call.add_argument("--gtf", default=None, help="Optional GTF/GFF3/BED gene intervals for .pbx coordinate matching.")
+    p_call.add_argument("--expressed-only", action="store_true", help="With --pbx, keep only variants in expressed genes.")
     p_call.add_argument("-v", "--verbose", action="store_true", help="Print Pass-0 calibration and E-gate diagnostics.")
 
     p_sm = sub.add_parser("small", help="Call germline SNPs and indels (< 50 bp) into VCF v4.3.")
@@ -38,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sm.add_argument("-t", "--threads", type=int, default=4, help="OpenMP worker threads.")
     p_sm.add_argument("--paradigm", default="unified", choices=["unified", "mdl", "flow", "cavity"],
                       help="Inference engine mode (default: unified).")
+    p_sm.add_argument("--pbx", default=None, help="Optional single-cell .pbx file or URL to annotate variants with expression.")
+    p_sm.add_argument("--gtf", default=None, help="Optional GTF/GFF3/BED gene intervals for .pbx coordinate matching.")
+    p_sm.add_argument("--expressed-only", action="store_true", help="With --pbx, keep only variants in expressed genes.")
     p_sm.add_argument("-v", "--verbose", action="store_true", help="Print calibration diagnostics.")
 
     p_sv = sub.add_parser("sv", help="Call structural variants (DEL, INS, INV, DUP >= 50 bp) into VCF v4.3.")
@@ -51,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="Inference engine mode (default: unified).")
     p_sv.add_argument("-v", "--verbose", action="store_true", help="Print calibration diagnostics.")
 
-    p_trio = sub.add_parser("trio", help="Call a proband and one or both parents together into one phased multi-sample VCF.")
+    p_trio = sub.add_parser("trio", aliases=["family"], help="Call a proband and one or both parents together into one phased multi-sample VCF.")
     for flag, name, who in (("-b", "--bam", "proband"), ("-m", "--mother", "mother"), ("-p", "--father", "father")):
         p_trio.add_argument(flag, name, required=flag == "-b", action="append", default=None,
                             help=f"Indexed BAM/CRAM file of the {who}; give it again for reads from another machine.")
@@ -62,6 +68,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="Sample names written to the VCF header.")
     p_trio.add_argument("-t", "--threads", type=int, default=8, help="OpenMP worker threads.")
     p_trio.add_argument("-v", "--verbose", action="store_true", help="Print what is learned from the reads.")
+
+    p_som = sub.add_parser("somatic", help="Call paired tumor-normal somatic SNVs and indels into VCF v4.3.")
+    p_som.add_argument("-b", "--tumor", "--tumour", dest="tumor", required=True, action="append",
+                       help="Indexed tumor BAM/CRAM file; repeat for multiple sequencing machines.")
+    p_som.add_argument("-n", "--normal", dest="normal", required=True, action="append",
+                       help="Indexed matched normal BAM/CRAM file; repeat for multiple sequencing machines.")
+    p_som.add_argument("-f", "--ref", required=True, help="Indexed reference FASTA file.")
+    p_som.add_argument("-o", "--out", required=True, help="Output VCF v4.3 file path.")
+    p_som.add_argument("-r", "--region", default="", help="Optional genomic region (chrom or chrom:start-end).")
+    p_som.add_argument("--tumor-name", default="TUMOR", help="Tumor sample name in VCF header.")
+    p_som.add_argument("--normal-name", default="NORMAL", help="Normal sample name in VCF header.")
+    p_som.add_argument("-t", "--threads", type=int, default=8, help="OpenMP worker threads.")
+    p_som.add_argument("--pbx", default=None, help="Optional single-cell .pbx file or URL to annotate variants with expression.")
+    p_som.add_argument("--gtf", default=None, help="Optional GTF/GFF3/BED gene intervals for .pbx coordinate matching.")
+    p_som.add_argument("--expressed-only", action="store_true", help="With --pbx, keep only variants in expressed genes.")
+    p_som.add_argument("-v", "--verbose", action="store_true", help="Print somatic learning diagnostics.")
 
     p_cal = sub.add_parser("calibrate", help="Run Pass-0 zero-flag channel self-calibration and print JSON.")
     p_cal.add_argument("-b", "--bam", required=True, help="Indexed input BAM/CRAM file.")
@@ -81,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
             threads=args.threads,
             paradigm=args.paradigm,
             verbose=args.verbose,
+            pbx=args.pbx,
+            gtf=args.gtf,
+            expressed_only=args.expressed_only,
         )
     if args.cmd == "small":
         return call_variants(
@@ -93,6 +118,9 @@ def main(argv: list[str] | None = None) -> int:
             paradigm=args.paradigm,
             verbose=args.verbose,
             small_only=True,
+            pbx=args.pbx,
+            gtf=args.gtf,
+            expressed_only=args.expressed_only,
         )
     if args.cmd == "sv":
         return call_sv(
@@ -105,11 +133,26 @@ def main(argv: list[str] | None = None) -> int:
             paradigm=args.paradigm,
             verbose=args.verbose,
         )
-    if args.cmd == "trio":
+    if args.cmd in ("trio", "family"):
         names = dict(zip(("proband_name", "maternal_name", "paternal_name"), args.samples))
         call_trio_joint(args.ref, args.bam, args.out, maternal_bam=args.mother or "", paternal_bam=args.father or "", region=args.region,
                         threads=args.threads, verbose=args.verbose, **names)
         return 0
+    if args.cmd == "somatic":
+        return call_somatic(
+            tumor_bam=args.tumor,
+            normal_bam=args.normal,
+            ref_path=args.ref,
+            out_vcf=args.out,
+            region=args.region,
+            tumor_name=args.tumor_name,
+            normal_name=args.normal_name,
+            threads=args.threads,
+            verbose=args.verbose,
+            pbx=args.pbx,
+            gtf=args.gtf,
+            expressed_only=args.expressed_only,
+        )
     if args.cmd == "calibrate":
         cm = calibrate_channel(args.bam, args.ref, args.region)
         print(json.dumps(cm.to_dict(), indent=2))

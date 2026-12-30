@@ -222,14 +222,18 @@ inline std::optional<Evidence> molecular_evidence(samFile* fp, hts_idx_t* idx, i
                     pending.push_back(p);
                 }
             }
+#ifdef _OPENMP
             #pragma omp taskloop shared(spellings,pending,failure)
+#endif
             for (size_t j=0;j<pending.size();++j) {
                 try {
                     auto& p=*pending[j];
                     p.options=spellings.emit(p.bases,p.quality);
                     if (p.options.empty()) throw std::logic_error("Missing reference exposure");
                 } catch (...) {
+#ifdef _OPENMP
                     #pragma omp critical(chiasm_placement_failure)
+#endif
                     { if (!failure) failure=std::current_exception(); }
                 }
             }

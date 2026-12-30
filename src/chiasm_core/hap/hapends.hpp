@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <list>
@@ -16,6 +17,11 @@ namespace hap {
 // worker ranges cleanly with zero temporary-file disk spills on WGS BAMs.
 class Endpoints {
 public:
+    static uint64_t next_id() {
+        static std::atomic<uint64_t> seq{1};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t id = next_id();
     struct Page {
         struct Placement { int64_t pos, span; size_t name; int role; };
         std::vector<Placement> at;

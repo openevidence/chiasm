@@ -86,3 +86,21 @@ In v2.4.0, one previously hardcoded heuristic constant was **retired**: the fixe
 | `seg_cn_len_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
 | `seg_cn_mq_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
 | `seg_cn_mq_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+
+
+## v2.5.0 Somatic Constant Sensitivity Audit (`0.5× / 2.0×` on HG008 `chr22` Illumina + Split-Half Null)
+
+Baseline (`CODE_SHA = 085e55596b13`, `chiasm_cli` `e6b10b0debfd`): SNV F1 `0.9831` (`58` TP / `2` FP), INDEL F1 `0.8730` (`55` TP / `2` FP), split-half null `0` PASS FPs.
+
+| Perturbation Arm | `chr22` SNV F1 (Δ) | `chr22` INDEL F1 (Δ) | Null PASS FP | Classification |
+|---|---:|---:|---:|---|
+| `somatic_qual_pass_0p5x` | 0.9508 (-3.23 pp) | 0.7733 (-9.97 pp) | 0 | OPERATING POINT (chosen; moves F1) |
+| `somatic_qual_pass_2p0x` | 1.0000 (+1.69 pp) | 0.8595 (-1.35 pp) | 0 | OPERATING POINT (chosen; moves F1) |
+| `hot_both_0p5x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+| `hot_both_2p0x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+| `growth_learn_0p5x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+| `growth_learn_2p0x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+| `fresh_init_0p5x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+| `fresh_init_2p0x` | 0.9831 (+0.00 pp) | 0.8730 (+0.00 pp) | 0 | HARMLESS_FLAT |
+
+All 6 internal somatic prior/learning perturbation arms (`hot_both`, `growth_learn`, `fresh_init` at `0.5×` and `2.0×`) produced **exact `0.00 pp` SNV/INDEL delta and `0` null FPs** (`HARMLESS_FLAT`). The output `FILTER=PASS` threshold (`QUAL >= 20.0`, a nominal `1%` posterior error) is a chosen operating point: at `10` it costs `9.97 pp` of INDEL F1, at `40` it costs `1.35 pp`. It stays an open target. The sweep covers four of the constants that v2.5.0 adds, on one chromosome (`58` SNVs, `69` INDELs) of one platform. Not swept yet: the grids of copy share and changed share in `Growth` (`hapkin.hpp`), its starting shares of `1/3`, and the factor of two allowed for depth in `Growth::alike`.

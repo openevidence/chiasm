@@ -1,7 +1,16 @@
 """CHIASM: Unified zero-tuning variant, structural variant, native lift, and joint trio calling."""
 from __future__ import annotations
 
-from typing import Sequence, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
+
+from ._pbx import (
+    PbxError,
+    PbxReader,
+    annotate_vcf_expression,
+    is_pbx_source,
+    read_pbx,
+    summarize_pbx_expression,
+)
 
 from ._core import (
     AlignStats,
@@ -17,6 +26,7 @@ from ._core import (
     rle_forward_loglik,
     run_call,
     run_sv,
+    run_somatic,
     run_trio_joint,
     score_locus,
 )
@@ -26,7 +36,7 @@ try:
     from importlib.metadata import version as _pkg_version
     __version__ = _pkg_version("chiasm")
 except Exception:
-    __version__ = "2.4.0"
+    __version__ = "2.5.0"
 
 __all__ = [
     "__version__",
@@ -38,6 +48,13 @@ __all__ = [
     "align_batch_to_bam",
     "call_variants",
     "call_sv",
+    "PbxError",
+    "PbxReader",
+    "annotate_vcf_expression",
+    "is_pbx_source",
+    "read_pbx",
+    "summarize_pbx_expression",
+    "call_somatic",
     "call_trio_joint",
     "calibrate_channel",
     "convex_rl_deconvolve",
@@ -108,6 +125,9 @@ def call_variants(
     verbose: bool = False,
     small_only: bool = False,
     sv_only: bool = False,
+    pbx: Optional[str] = None,
+    gtf: Optional[str] = None,
+    expressed_only: bool = False,
 ) -> int:
     """Call SNPs, indels (<50 bp), and structural variants (>=50 bp DEL, INS, INV, DUP) into VCF v4.3.
 
@@ -117,11 +137,37 @@ def call_variants(
     if small_only and sv_only:
         raise ValueError("small_only and sv_only cannot both be True")
     first, more = _files(bam_path)
-    return run_call(
+    out_str = str(out_vcf)
+    if pbx is not None and out_str == "-":
+        import os as _os
+        import tempfile as _tempfile
+        fd, tmp_vcf = _tempfile.mkstemp(prefix="chiasm_pbx_", suffix=".vcf")
+        _os.close(fd)
+        try:
+            rc = run_call(
+                bam_path=first,
+                more_bams=more,
+                ref_path=str(ref_path),
+                out_vcf=tmp_vcf,
+                region=str(region),
+                sample_name=str(sample_name),
+                threads=int(threads),
+                paradigm=str(paradigm),
+                verbose=bool(verbose),
+                small_only=bool(small_only),
+                sv_only=bool(sv_only),
+            )
+            if rc == 0:
+                annotate_vcf_expression(tmp_vcf, pbx, "-", gtf=gtf, expressed_only=bool(expressed_only))
+            return rc
+        finally:
+            if _os.path.exists(tmp_vcf):
+                _os.unlink(tmp_vcf)
+    rc = run_call(
         bam_path=first,
         more_bams=more,
         ref_path=str(ref_path),
-        out_vcf=str(out_vcf),
+        out_vcf=out_str,
         region=str(region),
         sample_name=str(sample_name),
         threads=int(threads),
@@ -130,6 +176,9 @@ def call_variants(
         small_only=bool(small_only),
         sv_only=bool(sv_only),
     )
+    if rc == 0 and pbx is not None:
+        annotate_vcf_expression(out_str, pbx, out_str, gtf=gtf, expressed_only=bool(expressed_only))
+    return rc
 
 
 def call_sv(
@@ -197,3 +246,67 @@ def call_trio_joint(
         threads=int(threads),
         verbose=bool(verbose),
     )
+
+
+def call_somatic(
+    tumor_bam: Union[str, Sequence[str]],
+    normal_bam: Union[str, Sequence[str]],
+    ref_path: str,
+    out_vcf: str,
+    *,
+    region: str = "",
+    tumor_name: str = "TUMOR",
+    normal_name: str = "NORMAL",
+    threads: int = 8,
+    verbose: bool = False,
+    pbx: Optional[str] = None,
+    gtf: Optional[str] = None,
+    expressed_only: bool = False,
+) -> int:
+    """Call paired tumor-normal somatic small variants (SNVs & indels) into VCF v4.3.
+
+    Accepts a single path or a sequence of paths for either tumor or normal (multi-machine calling).
+    Emits FILTER=PASS for somatic calls (QUAL >= 20) and LowQual for lower-confidence candidates.
+    """
+    t0, tmore = _files(tumor_bam)
+    n0, nmore = _files(normal_bam)
+    tbams = [t0, *tmore] if t0 else []
+    nbams = [n0, *nmore] if n0 else []
+    out_str = str(out_vcf)
+    if pbx is not None and out_str == "-":
+        import os as _os
+        import tempfile as _tempfile
+        fd, tmp_vcf = _tempfile.mkstemp(prefix="chiasm_pbx_som_", suffix=".vcf")
+        _os.close(fd)
+        try:
+            rc = run_somatic(
+                tumor_bams=tbams,
+                normal_bams=nbams,
+                ref_path=str(ref_path),
+                out_vcf=tmp_vcf,
+                region=str(region),
+                tumor_name=str(tumor_name),
+                normal_name=str(normal_name),
+                threads=int(threads),
+                verbose=bool(verbose),
+            )
+            if rc == 0:
+                annotate_vcf_expression(tmp_vcf, pbx, "-", gtf=gtf, expressed_only=bool(expressed_only))
+            return rc
+        finally:
+            if _os.path.exists(tmp_vcf):
+                _os.unlink(tmp_vcf)
+    rc = run_somatic(
+        tumor_bams=tbams,
+        normal_bams=nbams,
+        ref_path=str(ref_path),
+        out_vcf=out_str,
+        region=str(region),
+        tumor_name=str(tumor_name),
+        normal_name=str(normal_name),
+        threads=int(threads),
+        verbose=bool(verbose),
+    )
+    if rc == 0 and pbx is not None:
+        annotate_vcf_expression(out_str, pbx, out_str, gtf=gtf, expressed_only=bool(expressed_only))
+    return rc

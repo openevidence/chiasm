@@ -380,7 +380,7 @@ class WalkIndex {
         }
         width=(k+1)/2;stride=k+1-width;
         size_t count=1;
-        while(total/stride/count>bits && int(std::bit_width(count))<=2*width)count*=2;
+        while(total/stride/count>bits && int(std::bit_width(count))<=2*int(width))count*=2;
         start.assign(count+1,0);orientation.assign(count,0);
         auto visit=[&](auto emit){
             for(auto i:members){
