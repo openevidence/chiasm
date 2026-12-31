@@ -1,5 +1,7 @@
 # CHIASM
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 CHIASM is a single, zero-tuning C++20 variant caller for germline SNPs, indels, structural variants, Mendelian families, and paired tumor-normal somatic variants across Illumina, PacBio HiFi, and Oxford Nanopore reads—without pretrained neural weights or platform flags.
 
 https://github.com/user-attachments/assets/c9483b35-04da-4ba7-bdba-04c5ec875510
